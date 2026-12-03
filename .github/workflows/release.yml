@@ -34,3 +34,5 @@ jobs:
         with:
           files: DScribe.dmg
           generate_release_notes: true
+          # Tags like v1.6.0-beta are pre-releases: /releases/latest (the auto-update feed) skips them.
+          prerelease: ${{ contains(github.ref_name, '-') }}

@@ -7,11 +7,17 @@ An open-source alternative to Wispr Flow. Free to run: transcription uses a free
 
 ## What it does
 
-- **Hold Right Option (⌥), talk, release** — the text is pasted into the focused app.
+- **Hold the hotkey, talk, release** — the text is pasted into the focused app. The hotkey is Right Option (⌥) by default and can be changed in the app window's *Hotkey* panel to Right/Left ⌥, Right ⌘, Right ⌃, Right ⇧ or fn.
+- **Hands-free.** Double-tap the hotkey to keep recording without holding it; press it again to stop and paste. A 10-minute safety stop ends a forgotten session. On by default; turn it off in the *Hotkey* panel.
 - Removes filler words and stutters ("um", "the the").
 - Applies self-corrections: *"3 pm, no wait, 4 pm"* → *"4 PM"*.
 - Adds punctuation and capitalization; matches tone to the frontmost app (casual in chat, literal in code editors).
-- Personal dictionary for names and jargon: `~/.dscribe/dictionary.txt`.
+- **Cursor-aware.** Reads the text around your cursor, so new dictation matches what's already there: capitalization, names, language and tone. A space is added automatically when you continue a word.
+- **Edit mode.** Select text, hold the hotkey (Right Option by default) and say what to do with it: *"make this more formal"* or *"translate to Hindi"*. The selection is replaced with the edited text and the HUD shows *Edited*. Plain dictation still replaces the selection with your words.
+- Personal dictionary for names and jargon: `~/.dscribe/dictionary.txt`. Phonetic matching also rewrites sound-alikes to the dictionary spelling (f/ph, c/k, Mac/Mc, split or merged words, e.g. "Git Hub" → "GitHub").
+- **Snippets.** Say a trigger phrase and DScribe pastes its expansion. Define them in `~/.dscribe/snippets.txt`, one `trigger => expansion` per line, e.g. `my calendly => https://calendly.com/your-name/30min`. Triggers also work mid-sentence; *Edit Snippets…* opens the file.
+- **Saved, searchable history.** Dictations are saved to `~/.dscribe/history.jsonl` (pruned to the newest 2000) and can be searched in the app window's *History* panel.
+- **Verbatim mode.** `touch ~/.dscribe/verbatim` (or `DSCRIBE_VERBATIM=1`) keeps every word: no filler removal or rephrasing, only punctuation and capitalization. Remove the file to turn it off.
 - **Auto-updates** from GitHub Releases: checks at launch and every 6 hours and pops up *"A new version is available"* with the release notes (**Install & Relaunch**, **Remind Me Later**, **Skip This Version**). Installing verifies the download's SHA-256 and code signature, swaps the app in place and relaunches (waiting until you're not dictating), then shows what's new. Prefer no popup? Turn on *Install updates silently* in the app window's *Updates* panel. *Check for Updates…* is in the menu bar.
 - Dark app window with setup checks (API key, Microphone, Accessibility), a "try it" box and dictation history; it also lives in the menu bar after you close the window.
 
@@ -34,7 +40,10 @@ An open-source alternative to Wispr Flow. Free to run: transcription uses a free
 |---|---|---|
 | Live speech-to-text while you hold the key | `gemini-3.5-transcribe-live` | Streams audio over a WebSocket; free tier |
 | Cleanup on release (fillers, self-corrections, punctuation, tone) | `gemini-3.5-flash-lite` → `gemini-3.5-flash` | Text-only, ~1s |
+| Short dictations (1–2 words) | none (skipped) | Saves ~1s; `DSCRIBE_SHORT_SKIP_WORDS` |
 | Fallback if the live connection fails | Same chain, audio upload | Batch mode |
+
+The cleanup step also receives the text around your cursor (and the selection in edit mode).
 
 Typical latency after releasing the key is ~2 seconds.
 
@@ -51,7 +60,7 @@ gemini-3.5-flash-lite
 
 ## Privacy
 
-Audio goes straight from your Mac to the Google Gemini API using your own key. DScribe has no server and no telemetry. Your key never leaves your machine except in requests to Google. Free-tier Gemini usage may be used by Google to improve its products — use a paid key if that matters to you.
+Audio goes straight from your Mac to the Google Gemini API using your own key. The text around your cursor (up to ~600 characters before, ~300 after, and any selection) is also sent to the Gemini API with each dictation that goes through cleanup; DScribe never reads it from password fields. DScribe has no server and no telemetry. Your key never leaves your machine except in requests to Google. Free-tier Gemini usage may be used by Google to improve its products — use a paid key if that matters to you. Snippet expansions stay on your Mac (only trigger phrases are sent), and history is stored only locally in `~/.dscribe/history.jsonl` (turn off *Save history* to stop, *Clear…* to delete).
 
 ## Build from source
 
@@ -65,9 +74,10 @@ Requires Xcode command-line tools (Swift 5.9+). Headless pipeline test (no mic n
 
 ```sh
 DScribe.app/Contents/MacOS/DScribe --live sample.wav [AppName]   # 16 kHz mono PCM16 WAV
+DSCRIBE_CONTEXT_SELECTED="hey can u send it" DScribe.app/Contents/MacOS/DScribe --live sample.wav Slack   # fake a selection (edit mode)
 ```
 
-Releases are built by GitHub Actions: push a tag like `v1.0.0` and `DScribe.dmg` is attached to the release. Installed copies pick it up automatically.
+Releases are built by GitHub Actions: push a tag like `v1.0.0` and `DScribe.dmg` is attached to the release. Installed copies pick it up automatically. Tags with a suffix like `v1.6.0-beta` are published as pre-releases for manual testing: auto-update ignores them, and a beta install updates to the final `v1.6.0` when it ships.
 
 Updater test (no UI): `DScribe.app/Contents/MacOS/DScribe --check-update [--install]`. Build with `VERSION=1.0.0 ./build.sh` to simulate an old version; `DSCRIBE_UPDATE_FEED` points it at another release JSON.
 
@@ -75,8 +85,8 @@ Updater test (no UI): `DScribe.app/Contents/MacOS/DScribe --check-update [--inst
 
 ## Limitations / roadmap
 
-- Hotkey is fixed to Right Option; history is in-memory only (cleared on quit).
 - Spoken punctuation commands ("comma", "new paragraph") are unreliable because the live model drops them.
+- Edit mode needs a selection; voice undo ("scratch that") and custom style instructions are planned.
 - Unsigned, un-notarized build; first launch needs *Open Anyway* in Privacy & Security (see Install). You can also build from source, which avoids the warning.
 - Not affiliated with Wispr.
 
