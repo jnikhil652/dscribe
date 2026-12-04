@@ -47,6 +47,14 @@ struct Config {
         guard let s = try? String(contentsOfFile: dir + "/dictionary.txt", encoding: .utf8) else { return [] }
         return s.split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
     }
+    static var instructions: String {
+        guard let s = try? String(contentsOfFile: dir + "/instructions.txt", encoding: .utf8) else { return "" }
+        return s.split(separator: "\n", omittingEmptySubsequences: false)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.hasPrefix("#") }
+            .joined(separator: "\n")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
     static func ensureDir() {
         // One-time migration from the project's earlier name (~/.mumble).
         let legacy = NSHomeDirectory() + "/." + "mumble"
@@ -57,6 +65,10 @@ struct Config {
         let dict = dir + "/dictionary.txt"
         if !FileManager.default.fileExists(atPath: dict) {
             try? "# One term per line: names, jargon, product names to spell correctly\n".write(toFile: dict, atomically: true, encoding: .utf8)
+        }
+        let inst = dir + "/instructions.txt"
+        if !FileManager.default.fileExists(atPath: inst) {
+            try? "# Custom prompt instructions for dictation (lines starting with # are ignored).\n# Example: Transcribe Hindi speech in Romanized Hinglish (Latin script) instead of Devanagari.\n".write(toFile: inst, atomically: true, encoding: .utf8)
         }
     }
 }
@@ -78,6 +90,8 @@ enum Gemini {
         if let a = appName { p += "\n- The text will be inserted into the app \"\(a)\"; match an appropriate tone (casual in chat apps, tidy in email/docs, literal in code editors and terminals)." }
         let d = Config.dictionary.filter { !$0.hasPrefix("#") }
         if !d.isEmpty { p += "\n- Spell these terms exactly as written when heard: " + d.joined(separator: ", ") + "." }
+        let inst = Config.instructions
+        if !inst.isEmpty { p += "\n- Additional user instructions (override conflicting rules above):\n" + inst }
         return p
     }
 
@@ -346,6 +360,9 @@ final class AppState: ObservableObject {
     @Published var phase = "Ready"
     @Published var lastError: String? = nil
     @Published var history: [Entry] = []
+    @Published var keyInput = ""
+    @Published var keyMsg = ""
+    @Published var tryText = ""
 
     func refresh() {
         keySource = Config.lookup()?.source
@@ -379,9 +396,6 @@ struct StatusRow: View {
 
 struct MainView: View {
     @ObservedObject var st = AppState.shared
-    @State private var keyInput = ""
-    @State private var keyMsg = ""
-    @State private var tryText = ""
     let timer = Timer.publish(every: 1.5, on: .main, in: .common).autoconnect()
 
     var body: some View {
@@ -405,12 +419,12 @@ struct MainView: View {
                     VStack(alignment: .leading, spacing: 10) {
                         StatusRow(ok: st.keySource != nil, title: "Gemini API key",
                                   detail: st.keySource.map { "Found in \($0)" } ?? "Not found. Paste one below, or add export GEMINI_API_KEY=… to ~/.zshenv")
-                        if st.keySource == nil || !keyMsg.isEmpty {
+                        if st.keySource == nil || !st.keyMsg.isEmpty {
                             HStack {
-                                SecureField("Paste Gemini API key", text: $keyInput).textFieldStyle(.roundedBorder)
-                                Button("Save & Test") { saveKey() }.disabled(keyInput.trimmingCharacters(in: .whitespaces).isEmpty)
+                                SecureField("Paste Gemini API key", text: $st.keyInput).textFieldStyle(.roundedBorder)
+                                Button("Save & Test") { saveKey() }.disabled(st.keyInput.trimmingCharacters(in: .whitespaces).isEmpty)
                             }
-                            if !keyMsg.isEmpty { Text(keyMsg).font(.system(size: 11)).foregroundColor(keyMsg == "Key works ✓" ? .white : .red) }
+                            if !st.keyMsg.isEmpty { Text(st.keyMsg).font(.system(size: 11)).foregroundColor(st.keyMsg == "Key works ✓" ? .white : .red) }
                             Link("Get a free key at aistudio.google.com/apikey", destination: URL(string: "https://aistudio.google.com/apikey")!).font(.system(size: 11))
                         }
                         Divider()
@@ -429,7 +443,7 @@ struct MainView: View {
                 GroupBox(label: Text("Try it").font(.system(size: 12, weight: .semibold))) {
                     VStack(alignment: .leading, spacing: 6) {
                         Text("Click in the box, then hold Right ⌥ and speak.").font(.system(size: 11)).foregroundColor(.secondary)
-                        TextEditor(text: $tryText).font(.system(size: 13)).frame(height: 80)
+                        TextEditor(text: $st.tryText).font(.system(size: 13)).frame(height: 80)
                             .overlay(RoundedRectangle(cornerRadius: 4).stroke(Color.gray.opacity(0.4)))
                         if let e = st.lastError { Text("Last error: \(e)").font(.system(size: 11)).foregroundColor(.red) }
                     }.padding(6)
@@ -454,7 +468,8 @@ struct MainView: View {
                 UpdatesBox()
 
                 HStack {
-                    Button("Edit Dictionary…") { NSWorkspace.shared.open(URL(fileURLWithPath: Config.dir + "/dictionary.txt")) }
+                    Button("Edit Dictionary…") { Config.ensureDir(); NSWorkspace.shared.open(URL(fileURLWithPath: Config.dir + "/dictionary.txt")) }
+                    Button("Edit Instructions…") { Config.ensureDir(); NSWorkspace.shared.open(URL(fileURLWithPath: Config.dir + "/instructions.txt")) }
                     Spacer()
                     Text("DScribe stays in your menu bar when this window is closed.").font(.system(size: 10)).foregroundColor(.secondary)
                 }
@@ -469,8 +484,8 @@ struct MainView: View {
     }
 
     func saveKey() {
-        let k = keyInput.trimmingCharacters(in: .whitespacesAndNewlines)
-        keyMsg = "Testing…"
+        let k = st.keyInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        st.keyMsg = "Testing…"
         Task {
             let r = await Gemini.testKey(k)
             await MainActor.run {
@@ -479,8 +494,8 @@ struct MainView: View {
                     let path = Config.dir + "/api_key"
                     try? k.write(toFile: path, atomically: true, encoding: .utf8)
                     try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: path)
-                    keyMsg = "Key works ✓"; keyInput = ""; st.refresh()
-                } else { keyMsg = r }
+                    st.keyMsg = "Key works ✓"; st.keyInput = ""; st.refresh()
+                } else { st.keyMsg = r }
             }
         }
     }
@@ -893,7 +908,7 @@ final class HUD {
 
 // MARK: - App
 
-final class AppDelegate: NSObject, NSApplicationDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     let recorder = Recorder()
     let hud = HUD()
     var item: NSStatusItem!
@@ -920,6 +935,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         m.addItem(lastMenuItem)
         m.addItem(.separator())
         m.addItem(withTitle: "Edit Dictionary…", action: #selector(editDict), keyEquivalent: "").target = self
+        m.addItem(withTitle: "Edit Instructions…", action: #selector(editInstructions), keyEquivalent: "").target = self
         m.addItem(withTitle: "Open Privacy Settings…", action: #selector(openPrivacy), keyEquivalent: "").target = self
         updateMenuItem = NSMenuItem(title: "Check for Updates…", action: #selector(updateAction), keyEquivalent: ""); updateMenuItem.target = self
         m.addItem(updateMenuItem)
@@ -949,14 +965,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 520, height: 640),
                              styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
             w.title = "DScribe"; w.isReleasedWhenClosed = false
+            w.delegate = self
             w.appearance = NSAppearance(named: .darkAqua)
             w.backgroundColor = NSColor(white: 0.05, alpha: 1)
             w.contentView = NSHostingView(rootView: MainView())
             w.center(); window = w
         }
         AppState.shared.refresh()
+        NSApp.setActivationPolicy(.regular)
         window?.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        if (notification.object as? NSWindow) === window {
+            NSApp.setActivationPolicy(.accessory)
+        }
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -1111,7 +1135,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc func copyLast() {
         if let t = lastMenuItem.representedObject as? String { NSPasteboard.general.clearContents(); NSPasteboard.general.setString(t, forType: .string) }
     }
-    @objc func editDict() { NSWorkspace.shared.open(URL(fileURLWithPath: Config.dir + "/dictionary.txt")) }
+    @objc func editDict() { Config.ensureDir(); NSWorkspace.shared.open(URL(fileURLWithPath: Config.dir + "/dictionary.txt")) }
+    @objc func editInstructions() { Config.ensureDir(); NSWorkspace.shared.open(URL(fileURLWithPath: Config.dir + "/instructions.txt")) }
     @objc func openPrivacy() {
         NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")!)
     }
