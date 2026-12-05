@@ -26,6 +26,41 @@ enum DictationStyle: String, CaseIterable {
 
 struct Snippet { let trigger: String; let expansion: String }
 
+struct PolishPreset: Codable, Identifiable, Equatable {
+    var id: Int   // 1...3 (Option+1/2/3)
+    var name: String
+    var instruction: String
+
+    static let defaults: [PolishPreset] = [
+        PolishPreset(id: 1, name: "Professional", instruction: "Use a formal, official, polished business tone suitable for workplace or client communication."),
+        PolishPreset(id: 2, name: "Friendly", instruction: "Use a warm, approachable, positive tone while staying clear and natural."),
+        PolishPreset(id: 3, name: "Casual", instruction: "Use a relaxed, conversational tone, like texting a friend.")
+    ]
+
+    static let quickTones: [(name: String, instruction: String)] = [
+        ("Professional", defaults[0].instruction),
+        ("Friendly", defaults[1].instruction),
+        ("Casual", defaults[2].instruction),
+        ("Concise", "Make it brief and direct, cutting unnecessary words while keeping all key points."),
+        ("Confident", "Use a clear, decisive, self-assured tone without hedging or filler."),
+        ("Empathetic", "Use a considerate, understanding, supportive tone that acknowledges the reader."),
+        ("Simple English", "Use plain, everyday words and short, easy-to-read sentences.")
+    ]
+
+    static func load() -> [PolishPreset] {
+        guard let data = UserDefaults.standard.data(forKey: "polishPresets"),
+              let decoded = try? JSONDecoder().decode([PolishPreset].self, from: data),
+              decoded.count == 3 else { return defaults }
+        return decoded
+    }
+
+    static func save(_ presets: [PolishPreset]) {
+        if let data = try? JSONEncoder().encode(presets) {
+            UserDefaults.standard.set(data, forKey: "polishPresets")
+        }
+    }
+}
+
 struct Config {
     static let dir = NSHomeDirectory() + "/.dscribe"
     static var models: [String] {
@@ -348,19 +383,24 @@ enum Gemini {
         return (raw, "raw", false)
     }
 
-    /// Rewrites selected text for clarity and grammar while keeping meaning, tone, language and formatting.
-    static func polish(text: String, appName: String?) async -> Result<(text: String, model: String), Failure> {
+    /// Rewrites selected text for clarity and grammar while keeping meaning, language and formatting (or a preset tone).
+    static func polish(text: String, appName: String?, preset: PolishPreset? = nil) async -> Result<(text: String, model: String), Failure> {
         guard let key = Config.apiKey else { return .failure(Failure(description: "No API key")) }
+        let keepTone = preset == nil ? ", tone" : ""
         var p = """
         You are a writing assistant. Rewrite the user's text so it reads clearly and naturally.
         Rules:
         - Fix grammar, spelling and punctuation.
         - Remove filler words and repetition; tighten awkward phrasing.
-        - Keep the meaning, language, tone, formatting (lists, line breaks), names, numbers, links and code exactly.
+        - Keep the meaning, language\(keepTone), formatting (lists, line breaks), names, numbers, links and code exactly.
         - Do not add new content or commentary, and do not translate into another language.
         - Output ONLY the rewritten text, nothing else.
         """
-        if let a = appName { p += "\n- The text is in the app \"\(a)\"; match an appropriate tone for it." }
+        if let preset {
+            p += "\n- Rewrite in this tone: \(preset.name) — \(preset.instruction)"
+        } else if let a = appName {
+            p += "\n- The text is in the app \"\(a)\"; match an appropriate tone for it."
+        }
         let d = Config.dictionary.filter { !$0.hasPrefix("#") }
         if !d.isEmpty {
             p += "\n- Personal dictionary (exact spellings): " + d.joined(separator: ", ") + "."
@@ -866,6 +906,7 @@ final class AppState: ObservableObject {
     @Published var handsFreeEnabled: Bool = UserDefaults.standard.object(forKey: "handsFree") as? Bool ?? true { didSet { UserDefaults.standard.set(handsFreeEnabled, forKey: "handsFree") } }
     @Published var translateTo: String = UserDefaults.standard.string(forKey: "translateTo") ?? "" { didSet { UserDefaults.standard.set(translateTo, forKey: "translateTo") } }
     @Published var style: DictationStyle = DictationStyle(rawValue: UserDefaults.standard.string(forKey: "style") ?? "") ?? .clean { didSet { UserDefaults.standard.set(style.rawValue, forKey: "style") } }
+    @Published var polishPresets: [PolishPreset] = PolishPreset.load() { didSet { PolishPreset.save(polishPresets) } }
     init() { history = saveHistory ? HistoryStore.load() : [] }
 
     func refresh() {
@@ -881,6 +922,7 @@ final class AppState: ObservableObject {
         lastError = nil
     }
     func clearHistory() { history = []; HistoryStore.clear() }
+    func resetPolishPresets() { polishPresets = PolishPreset.defaults }
     var ready: Bool { keySource != nil && mic && ax }
 }
 
@@ -959,7 +1001,6 @@ struct MainView: View {
                         }.pickerStyle(.menu)
                         Toggle("Hands-free: double-tap to start, tap again to stop", isOn: $st.handsFreeEnabled).font(.system(size: 12))
                         Text("Hold it, speak, release. Right-side keys avoid clashing with shortcuts.").font(.system(size: 11)).foregroundColor(.secondary)
-                        Text("⌃⌥P  Polish selected text").font(.system(size: 11)).foregroundColor(.secondary)
                         Divider().padding(.vertical, 2)
                         Picker("Translate to", selection: $st.translateTo) {
                             ForEach(Config.translateLanguages, id: \.code) { Text($0.name).tag($0.code) }
@@ -970,6 +1011,43 @@ struct MainView: View {
                             ForEach(DictationStyle.allCases, id: \.self) { Text($0.label).tag($0) }
                         }.pickerStyle(.segmented)
                         Text(Config.verbatimOverride ? "Overridden to Verbatim by ~/.dscribe/verbatim or DSCRIBE_VERBATIM=1." : st.style.description).font(.system(size: 11)).foregroundColor(.secondary)
+                    }.padding(6)
+                }
+
+                GroupBox(label: Text("Polish").font(.system(size: 12, weight: .semibold))) {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("Select text in any app and press a shortcut to rewrite it in that tone.")
+                            .font(.system(size: 11)).foregroundColor(.secondary)
+                        ForEach($st.polishPresets) { $preset in
+                            VStack(alignment: .leading, spacing: 6) {
+                                HStack(spacing: 8) {
+                                    Text("⌥\(preset.id)")
+                                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                                        .padding(.horizontal, 7).padding(.vertical, 3)
+                                        .background(Color.white.opacity(0.12))
+                                        .clipShape(RoundedRectangle(cornerRadius: 4))
+                                    TextField("Name", text: $preset.name).textFieldStyle(.roundedBorder)
+                                    Menu("Tones") {
+                                        ForEach(PolishPreset.quickTones, id: \.name) { tone in
+                                            Button(tone.name) {
+                                                preset.name = tone.name
+                                                preset.instruction = tone.instruction
+                                            }
+                                        }
+                                    }.menuStyle(.borderlessButton).fixedSize()
+                                }
+                                TextField("Tone instruction", text: $preset.instruction, axis: .vertical)
+                                    .textFieldStyle(.roundedBorder)
+                                    .lineLimit(2...4)
+                                    .font(.system(size: 12))
+                            }
+                            if preset.id != st.polishPresets.last?.id { Divider() }
+                        }
+                        HStack {
+                            Text("⌃⌥P  Polish selected text (neutral)").font(.system(size: 11)).foregroundColor(.secondary)
+                            Spacer()
+                            Button("Reset to defaults") { st.resetPolishPresets() }.font(.system(size: 11))
+                        }
                     }.padding(6)
                 }
 
@@ -1567,15 +1645,22 @@ final class HUD {
         }
     }
 
-    func processing() {
+    func processing(label: String? = nil) {
         DispatchQueue.main.async {
             self.cancelPendingHide()
             self.mode = .processing
             self.shimmerPhase = 0
             self.startTimer()
             let barsTotalWidth = CGFloat(self.barCount) * self.barWidth + CGFloat(self.barCount - 1) * self.barGap
-            self.configureLayers(barsVisible: true, barsX: (self.compactWidth - barsTotalWidth) / 2, indicatorKind: nil, text: nil, textX: 0, textWidth: 0)
-            self.present(width: self.compactWidth)
+            if let label, !label.isEmpty {
+                let tw = self.measuredWidth(for: label, maxWidth: 240)
+                let totalWidth = max(self.compactWidth, 14 + barsTotalWidth + 10 + tw + 14)
+                self.configureLayers(barsVisible: true, barsX: 14, indicatorKind: nil, text: label, textX: 14 + barsTotalWidth + 10, textWidth: tw)
+                self.present(width: totalWidth)
+            } else {
+                self.configureLayers(barsVisible: true, barsX: (self.compactWidth - barsTotalWidth) / 2, indicatorKind: nil, text: nil, textX: 0, textWidth: 0)
+                self.present(width: self.compactWidth)
+            }
         }
     }
 
@@ -1826,6 +1911,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     var handsFreeTimer: Timer?
     var pressAt = Date(), pressStarted = false, ignoreNextUp = false
     var hotkeyMenuItem: NSMenuItem!
+    var polishStatusMenu: NSMenu!
+    var polishEditMenu: NSMenu!
+    var eventTap: CFMachPort?
+    var eventTapSource: CFRunLoopSource?
+    var swallowedPolishKeyCodes = Set<Int64>()
     var cancellables = Set<AnyCancellable>()
     var busy = false
     var frontApp: String?
@@ -1843,8 +1933,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         m.addItem(.separator())
         hotkeyMenuItem = NSMenuItem(title: "", action: nil, keyEquivalent: ""); hotkeyMenuItem.isEnabled = false
         m.addItem(hotkeyMenuItem)
-        let polishMenuItem = NSMenuItem(title: "Polish Selection  ⌃⌥P", action: #selector(polish), keyEquivalent: "")
-        polishMenuItem.target = self
+        let polishMenuItem = NSMenuItem(title: "Polish", action: nil, keyEquivalent: "")
+        polishStatusMenu = NSMenu(title: "Polish")
+        polishMenuItem.submenu = polishStatusMenu
         m.addItem(polishMenuItem)
         lastMenuItem = NSMenuItem(title: "Last: —", action: #selector(copyLast), keyEquivalent: ""); lastMenuItem.target = self
         m.addItem(lastMenuItem)
@@ -1868,6 +1959,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self?.keyDownEvent(e) == true ? nil : e
         }
         buildMainMenu()
+        AppState.shared.$polishPresets.sink { [weak self] presets in self?.rebuildPolishMenus(presets) }.store(in: &cancellables)
+        installPolishEventTap()
         let u = Updater.shared
         u.isIdle = { [weak self] in guard let self else { return true }; return !self.busy && !self.recorder.recording }
         u.onChange = { [weak self] in self?.refreshUpdateMenu() }
@@ -1913,11 +2006,82 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         edit.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
         edit.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
         edit.addItem(.separator())
-        let polishMain = NSMenuItem(title: "Polish Selection", action: #selector(polish), keyEquivalent: "p")
-        polishMain.keyEquivalentModifierMask = [.control, .option]
-        polishMain.target = self
+        let polishMain = NSMenuItem(title: "Polish", action: nil, keyEquivalent: "")
+        polishEditMenu = NSMenu(title: "Polish")
+        polishMain.submenu = polishEditMenu
         edit.addItem(polishMain)
         NSApp.mainMenu = main
+    }
+
+    func rebuildPolishMenus(_ presets: [PolishPreset]) {
+        for (menu, useKeyEq) in [(polishStatusMenu, false), (polishEditMenu, true)] {
+            guard let menu else { continue }
+            menu.removeAllItems()
+            for p in presets {
+                let title = useKeyEq ? p.name : "\(p.name)  ⌥\(p.id)"
+                let item = NSMenuItem(title: title, action: #selector(polishFromMenu(_:)), keyEquivalent: useKeyEq ? "\(p.id)" : "")
+                if useKeyEq { item.keyEquivalentModifierMask = [.option] }
+                item.tag = p.id
+                item.target = self
+                menu.addItem(item)
+            }
+            menu.addItem(.separator())
+            let neutralTitle = useKeyEq ? "Polish (neutral)" : "Polish (neutral)  ⌃⌥P"
+            let neutral = NSMenuItem(title: neutralTitle, action: #selector(polishFromMenu(_:)), keyEquivalent: useKeyEq ? "p" : "")
+            if useKeyEq { neutral.keyEquivalentModifierMask = [.control, .option] }
+            neutral.tag = 0
+            neutral.target = self
+            menu.addItem(neutral)
+        }
+    }
+
+    private static func polishPresetId(forKeyCode code: Int64) -> Int? {
+        switch code {
+        case 18: return 1
+        case 19: return 2
+        case 20: return 3
+        default: return nil
+        }
+    }
+
+    /// Active event tap so ⌥1/⌥2/⌥3 are swallowed before US layouts insert ¡ ™ £ over the selection.
+    func installPolishEventTap() {
+        guard AXIsProcessTrusted() else { return }
+        let mask = CGEventMask((1 << CGEventType.keyDown.rawValue) | (1 << CGEventType.keyUp.rawValue))
+        guard let tap = CGEvent.tapCreate(
+            tap: .cgSessionEventTap,
+            place: .headInsertEventTap,
+            options: .defaultTap,
+            eventsOfInterest: mask,
+            callback: { _, type, event, userInfo in
+                guard let userInfo else { return Unmanaged.passUnretained(event) }
+                let delegate = Unmanaged<AppDelegate>.fromOpaque(userInfo).takeUnretainedValue()
+                if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+                    if let tap = delegate.eventTap { CGEvent.tapEnable(tap: tap, enable: true) }
+                    return Unmanaged.passUnretained(event)
+                }
+                let code = event.getIntegerValueField(.keyboardEventKeycode)
+                let presetId = AppDelegate.polishPresetId(forKeyCode: code)
+                let mods = event.flags.intersection([.maskAlternate, .maskCommand, .maskControl, .maskShift])
+                if type == .keyDown, let id = presetId, mods == .maskAlternate {
+                    delegate.swallowedPolishKeyCodes.insert(code)
+                    if event.getIntegerValueField(.keyboardEventAutorepeat) == 0 {
+                        DispatchQueue.main.async { delegate.polishPreset(id: id) }
+                    }
+                    return nil
+                }
+                if type == .keyUp, delegate.swallowedPolishKeyCodes.remove(code) != nil || (presetId != nil && mods == .maskAlternate) {
+                    return nil
+                }
+                return Unmanaged.passUnretained(event)
+            },
+            userInfo: Unmanaged.passUnretained(self).toOpaque()
+        ) else { return }
+        eventTap = tap
+        let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
+        eventTapSource = source
+        CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
+        CGEvent.tapEnable(tap: tap, enable: true)
     }
 
     var axPollTimer: Timer?
@@ -2011,13 +2175,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @discardableResult
     func keyDownEvent(_ e: NSEvent) -> Bool {
         let mods = e.modifierFlags.intersection([.control, .option, .command, .shift])
-        guard e.keyCode == 35, mods == [.control, .option] else { return false }
-        polish()
-        return true
+        if e.keyCode == 35, mods == [.control, .option] {
+            polish(preset: nil)
+            return true
+        }
+        if mods == [.option], let id = Self.polishPresetId(forKeyCode: Int64(e.keyCode)) {
+            if !e.isARepeat { polishPreset(id: id) }
+            return true
+        }
+        return false
+    }
+
+    @objc func polishFromMenu(_ sender: NSMenuItem) {
+        if sender.tag > 0 { polishPreset(id: sender.tag) } else { polish(preset: nil) }
+    }
+
+    func polishPreset(id: Int) {
+        polish(preset: AppState.shared.polishPresets.first(where: { $0.id == id }))
     }
 
     /// Rewrites the currently selected text in place using Gemini.
-    @objc func polish() {
+    @objc func polish() { polish(preset: nil) }
+
+    func polish(preset: PolishPreset?) {
         guard !busy, !recorder.recording else { return }
         busy = true
         let app = NSWorkspace.shared.frontmostApplication?.localizedName
@@ -2051,9 +2231,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self.hud.hide(after: 1.5)
                 return
             }
-            DispatchQueue.main.async { AppState.shared.phase = "Polishing…" }
-            self.hud.processing()
-            switch await Gemini.polish(text: selected, appName: app) {
+            let phaseLabel = preset.map { "Polishing · \($0.name)…" } ?? "Polishing…"
+            DispatchQueue.main.async { AppState.shared.phase = phaseLabel }
+            self.hud.processing(label: preset.map { "Polishing · \($0.name)…" })
+            switch await Gemini.polish(text: selected, appName: app, preset: preset) {
             case .success(let res):
                 guard !res.text.isEmpty else {
                     self.hud.message("Select text to polish", kind: .info)
@@ -2062,11 +2243,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
                 await MainActor.run {
                     Inserter.paste(res.text)
-                    let modelLabel = "polish+\(res.model)"
+                    let modelLabel = preset.map { "polish-\($0.name.lowercased())+\(res.model)" } ?? "polish+\(res.model)"
+                    let doneLabel = preset.map { "Polished · \($0.name)" } ?? "Polished"
                     AppState.shared.add(text: res.text, model: modelLabel, app: app)
                     self.lastMenuItem.title = "Last: " + String(res.text.prefix(48))
                     self.lastMenuItem.representedObject = res.text
-                    self.hud.message("Polished", kind: .success)
+                    self.hud.message(doneLabel, kind: .success)
                     self.hud.hide(after: 0.9)
                 }
             case .failure(let err):
