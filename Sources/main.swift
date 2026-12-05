@@ -1329,10 +1329,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSApp.mainMenu = main
     }
 
+    var axPollTimer: Timer?
+
     func requestPermissions() {
         AVCaptureDevice.requestAccess(for: .audio) { _ in }
+        guard !AXIsProcessTrusted() else { return }
+        // Not trusted. If System Settings still holds a grant made for a differently-signed build (e.g. the
+        // old ad-hoc releases), its toggle shows ON but no longer matches this binary, and the user is stuck
+        // ("already allowed, yet it keeps asking"). Clear our own stale Accessibility entry so the prompt below
+        // adds a fresh one and a single toggle fixes it.
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/tccutil")
+        p.arguments = ["reset", "Accessibility", Bundle.main.bundleIdentifier ?? "fun.buildverse.dscribe"]
+        try? p.run(); p.waitUntilExit()
         let opts = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
         _ = AXIsProcessTrustedWithOptions(opts)
+        // Global key monitors added before the grant don't start delivering events, so once the user allows
+        // Accessibility, relaunch to pick it up without them having to quit and reopen.
+        axPollTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] t in
+            guard AXIsProcessTrusted() else { return }
+            t.invalidate(); self?.axPollTimer = nil
+            self?.relaunch()
+        }
+    }
+
+    func relaunch() {
+        let path = Bundle.main.bundlePath
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/bin/sh")
+        p.arguments = ["-c", "sleep 1; /usr/bin/open \"$0\"", path]
+        try? p.run()
+        NSApp.terminate(nil)
     }
 
     /// Menu-bar wave mark (template image, adapts to light/dark menu bar). Thicker stroke while listening.

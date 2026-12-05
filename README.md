@@ -83,6 +83,8 @@ Updater test (no UI): `DScribe.app/Contents/MacOS/DScribe --check-update [--inst
 
 **Release signing.** Ad-hoc signed builds are identified by their exact binary hash, so macOS drops the Accessibility/Microphone grants after every update. Sign releases with a stable self-signed identity instead: run `scripts/make-signing-cert.sh` once and add the two secrets it prints (`SIGNING_CERT_P12`, `SIGNING_CERT_PASSWORD`); the release workflow uses them when present. Locally: `SIGN_IDENTITY="DScribe Self-Signed" ./build.sh`.
 
+**Stale Accessibility grants.** A grant made for a differently-signed build (any ad-hoc release up to v1.3.0) keeps its toggle ON in System Settings but no longer matches the app, so macOS keeps asking. On launch, if Accessibility is not trusted, DScribe runs `tccutil reset Accessibility fun.buildverse.dscribe` to clear its own stale entry before prompting, then relaunches itself as soon as the grant lands (global key monitors added before the grant don't receive events). Manual fix: `tccutil reset Accessibility fun.buildverse.dscribe`, reopen DScribe, allow it once.
+
 ## Limitations / roadmap
 
 - Spoken punctuation commands ("comma", "new paragraph") are unreliable because the live model drops them.
