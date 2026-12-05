@@ -72,6 +72,11 @@ struct Config {
         // Fallback chain: strongest/newest first, fastest last (overridable via DSCRIBE_MODELS or ~/.dscribe/models).
         return ["gemini-4-hydrogen", "gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.5-flash-lite"]
     }
+    /// Delay before starting the last model as a hedged race in parallel (0 disables racing). DSCRIBE_HEDGE_MS overrides; default 2.5s.
+    static var hedgeDelay: TimeInterval {
+        if let s = ProcessInfo.processInfo.environment["DSCRIBE_HEDGE_MS"], let ms = Double(s) { return max(0, ms / 1000) }
+        return 2.5
+    }
     /// gemini-4-* and gemini-3.8-* reject "minimal" thinkingLevel (HTTP 400); smaller flash models accept it for ~1-3s latency.
     static func thinking(for model: String) -> [String: Any] {
         let level = (model.hasPrefix("gemini-4-") || model.hasPrefix("gemini-3.8-")) ? "low" : "minimal"
@@ -375,8 +380,7 @@ enum Gemini {
             "contents": [["parts": [["text": raw]]]],
             "generationConfig": ["temperature": 0]
         ]
-        // Bounded per-position timeouts: 5s first, 3s middle, 6s last.
-        if case .success(let res) = await generate(key: key, body: body, timeout: { i, n in i == 0 ? 5 : (i == n - 1 ? 6 : 3) }) {
+        if case .success(let res) = await generate(key: key, body: body, primaryTimeout: 8, middleTimeout: 3, lastTimeout: 6, kind: translating ? "translate" : "dictation") {
             let p = parse(res.text)
             return (expandSnippets(p.text), res.model, p.edited)
         }
@@ -411,7 +415,7 @@ enum Gemini {
             "contents": [["parts": [["text": text]]]],
             "generationConfig": ["temperature": 0]
         ]
-        let res = await generate(key: key, body: body, timeout: { i, n in i == 0 ? 5 : (i == n - 1 ? 6 : 3) })
+        let res = await generate(key: key, body: body, primaryTimeout: 8, middleTimeout: 3, lastTimeout: 6, kind: "polish")
         return res.map { (parse($0.text).text, $0.model) }
     }
 
@@ -431,47 +435,134 @@ enum Gemini {
 
     struct Failure: Error, CustomStringConvertible { let description: String }
 
-    /// Walks Config.models in order with per-position timeouts and thinkingConfig; retries once without thinkingConfig on HTTP 400 thinking-level errors.
-    private static func generate(key: String, body: [String: Any], timeout: (Int, Int) -> TimeInterval) async -> Result<(text: String, model: String), Failure> {
+    /// Extracts token counts from a Gemini `usageMetadata` dictionary.
+    private static func parseUsage(_ um: [String: Any]?) -> (prompt: Int, audio: Int, output: Int, thinking: Int) {
+        guard let um else { return (0, 0, 0, 0) }
+        let prompt = um["promptTokenCount"] as? Int ?? 0
+        let output = (um["candidatesTokenCount"] as? Int) ?? (um["responseTokenCount"] as? Int) ?? 0
+        let thinking = um["thoughtsTokenCount"] as? Int ?? 0
+        let details = um["promptTokensDetails"] as? [[String: Any]] ?? []
+        let audio = details.reduce(0) { sum, d in
+            (d["modality"] as? String)?.uppercased() == "AUDIO" ? sum + (d["tokenCount"] as? Int ?? 0) : sum
+        }
+        return (prompt, audio, output, thinking)
+    }
+
+    /// Single-model generateContent call with thinkingConfig and one retry without thinkingConfig on HTTP 400 thinking-level errors.
+    private static func attempt(model: String, key: String, body: [String: Any], timeout: TimeInterval, kind: String, audioSeconds: Double = 0) async -> Result<(text: String, model: String), Failure> {
+        let url = URL(string: "https://generativelanguage.googleapis.com/v1beta/models/\(model):generateContent")!
+        var lastErr = "\(model): no attempt"
+        var sentRequest = false
+        for includeThinking in [true, false] {
+            if Task.isCancelled {
+                if sentRequest { UsageStore.recordAbandoned() }
+                return .failure(Failure(description: "\(model): cancelled"))
+            }
+            var b = body
+            var gen = (b["generationConfig"] as? [String: Any]) ?? [:]
+            if includeThinking { gen["thinkingConfig"] = Config.thinking(for: model) }
+            else { gen.removeValue(forKey: "thinkingConfig") }
+            b["generationConfig"] = gen
+            guard let data = try? JSONSerialization.data(withJSONObject: b) else {
+                return .failure(Failure(description: "invalid request body"))
+            }
+            var req = URLRequest(url: url)
+            req.httpMethod = "POST"; req.timeoutInterval = timeout
+            req.setValue(key, forHTTPHeaderField: "x-goog-api-key"); req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.httpBody = data
+            sentRequest = true
+            do {
+                let (resp, r) = try await URLSession.shared.data(for: req)
+                let code = (r as? HTTPURLResponse)?.statusCode ?? 0
+                if code != 200 {
+                    let msg = String(data: resp, encoding: .utf8) ?? ""
+                    if includeThinking && code == 400 && (msg.localizedCaseInsensitiveContains("thinking level") || msg.localizedCaseInsensitiveContains("thinkinglevel")) {
+                        continue
+                    }
+                    lastErr = "\(model): HTTP \(code) \(msg.prefix(160))"
+                    break
+                }
+                guard let j = try? JSONSerialization.jsonObject(with: resp) as? [String: Any] else {
+                    lastErr = "\(model): invalid JSON"; break
+                }
+                let parts = ((j["candidates"] as? [[String: Any]])?.first?["content"] as? [String: Any])?["parts"] as? [[String: Any]] ?? []
+                let text = parts.compactMap { $0["text"] as? String }.joined().trimmingCharacters(in: .whitespacesAndNewlines)
+                if text.isEmpty { lastErr = "\(model): empty response"; break }
+                let u = parseUsage(j["usageMetadata"] as? [String: Any])
+                UsageStore.record(UsageEvent(date: Date(), kind: kind, model: model, promptTokens: u.prompt, audioTokens: u.audio, outputTokens: u.output, thinkingTokens: u.thinking, audioSeconds: audioSeconds))
+                return .success((text, model))
+            } catch {
+                lastErr = "\(model): \(error.localizedDescription)"; break
+            }
+        }
+        if sentRequest { UsageStore.recordAbandoned() }
+        return .failure(Failure(description: lastErr))
+    }
+
+    private enum RaceEvent {
+        case result(isPrimary: Bool, Result<(text: String, model: String), Failure>)
+        case timer
+    }
+
+    /// Races primary (first) against hedge (last) after Config.hedgeDelay, then falls back through middle models in order.
+    private static func generate(key: String, body: [String: Any], primaryTimeout: TimeInterval, middleTimeout: TimeInterval, lastTimeout: TimeInterval, kind: String, audioSeconds: Double = 0) async -> Result<(text: String, model: String), Failure> {
         let models = Config.models
+        guard !models.isEmpty else { return .failure(Failure(description: "no models")) }
+        let delay = Config.hedgeDelay
+        guard models.count >= 2, let primary = models.first, let hedge = models.last, primary != hedge, delay > 0 else {
+            var lastErr = "no models"
+            for (i, model) in models.enumerated() {
+                let t = i == 0 ? primaryTimeout : (i == models.count - 1 ? lastTimeout : middleTimeout)
+                switch await attempt(model: model, key: key, body: body, timeout: t, kind: kind, audioSeconds: audioSeconds) {
+                case .success(let val): return .success(val)
+                case .failure(let err): lastErr = err.description
+                }
+            }
+            return .failure(Failure(description: lastErr))
+        }
         var lastErr = "no models"
-        for (i, model) in models.enumerated() {
-            let url = URL(string: "https://generativelanguage.googleapis.com/v1beta/models/\(model):generateContent")!
-            let t = timeout(i, models.count)
-            for includeThinking in [true, false] {
-                var b = body
-                var gen = (b["generationConfig"] as? [String: Any]) ?? [:]
-                if includeThinking { gen["thinkingConfig"] = Config.thinking(for: model) }
-                else { gen.removeValue(forKey: "thinkingConfig") }
-                b["generationConfig"] = gen
-                guard let data = try? JSONSerialization.data(withJSONObject: b) else {
-                    return .failure(Failure(description: "invalid request body"))
-                }
-                var req = URLRequest(url: url)
-                req.httpMethod = "POST"; req.timeoutInterval = t
-                req.setValue(key, forHTTPHeaderField: "x-goog-api-key"); req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-                req.httpBody = data
-                do {
-                    let (resp, r) = try await URLSession.shared.data(for: req)
-                    let code = (r as? HTTPURLResponse)?.statusCode ?? 0
-                    if code != 200 {
-                        let msg = String(data: resp, encoding: .utf8) ?? ""
-                        if includeThinking && code == 400 && (msg.localizedCaseInsensitiveContains("thinking level") || msg.localizedCaseInsensitiveContains("thinkinglevel")) {
-                            continue
+        let raced: Result<(text: String, model: String), Failure>? = await withTaskGroup(of: RaceEvent.self) { group in
+            group.addTask { .result(isPrimary: true, await attempt(model: primary, key: key, body: body, timeout: primaryTimeout, kind: kind, audioSeconds: audioSeconds)) }
+            group.addTask {
+                try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+                return .timer
+            }
+            var hedgeStarted = false, primaryDone = false, hedgeDone = false
+            for await event in group {
+                switch event {
+                case .timer:
+                    if !hedgeStarted {
+                        hedgeStarted = true
+                        group.addTask { .result(isPrimary: false, await attempt(model: hedge, key: key, body: body, timeout: lastTimeout, kind: kind, audioSeconds: audioSeconds)) }
+                    }
+                case .result(let isPrimary, let res):
+                    if case .success = res {
+                        group.cancelAll()
+                        return res
+                    }
+                    if case .failure(let err) = res { lastErr = err.description }
+                    if isPrimary {
+                        primaryDone = true
+                        if !hedgeStarted {
+                            hedgeStarted = true
+                            group.addTask { .result(isPrimary: false, await attempt(model: hedge, key: key, body: body, timeout: lastTimeout, kind: kind, audioSeconds: audioSeconds)) }
                         }
-                        lastErr = "\(model): HTTP \(code) \(msg.prefix(160))"
-                        break
+                    } else {
+                        hedgeDone = true
                     }
-                    guard let j = try? JSONSerialization.jsonObject(with: resp) as? [String: Any] else {
-                        lastErr = "\(model): invalid JSON"; break
+                    if primaryDone && hedgeDone {
+                        group.cancelAll()
+                        return nil
                     }
-                    let parts = ((j["candidates"] as? [[String: Any]])?.first?["content"] as? [String: Any])?["parts"] as? [[String: Any]] ?? []
-                    let text = parts.compactMap { $0["text"] as? String }.joined().trimmingCharacters(in: .whitespacesAndNewlines)
-                    if text.isEmpty { lastErr = "\(model): empty response"; break }
-                    return .success((text, model))
-                } catch {
-                    lastErr = "\(model): \(error.localizedDescription)"; break
                 }
+            }
+            return nil
+        }
+        if let raced { return raced }
+        for model in models.dropFirst().dropLast() {
+            switch await attempt(model: model, key: key, body: body, timeout: middleTimeout, kind: kind, audioSeconds: audioSeconds) {
+            case .success(let val): return .success(val)
+            case .failure(let err): lastErr = err.description
             }
         }
         return .failure(Failure(description: lastErr))
@@ -484,8 +575,9 @@ enum Gemini {
             "contents": [["parts": [["inlineData": ["mimeType": "audio/wav", "data": wav.base64EncodedString()]]]]],
             "generationConfig": ["temperature": 0]
         ]
+        let audioSeconds = Double(max(0, wav.count - 44)) / 32000.0
         // Short timeout on preferred models so an overloaded one doesn't stall dictation.
-        switch await generate(key: key, body: body, timeout: { i, n in i < n - 1 ? 8 : 30 }) {
+        switch await generate(key: key, body: body, primaryTimeout: 12, middleTimeout: 8, lastTimeout: 30, kind: "dictation", audioSeconds: audioSeconds) {
         case .success(let res):
             let p = parse(res.text)
             return (expandSnippets(p.text), res.model, p.edited)
@@ -514,6 +606,13 @@ final class LiveSession {
     private var translated: [String] = []
     private var lastInputAt: Date?
     private var lastOutputAt: Date?
+    private var bytesSent = 0
+    private var recorded = false
+    private var hasUsage = false
+    private var usagePrompt = 0
+    private var usageAudio = 0
+    private var usageOutput = 0
+    private var usageThinking = 0
 
     init(translateTo: String = "") {
         self.translateTo = translateTo
@@ -588,6 +687,7 @@ final class LiveSession {
     }
 
     private func sendAudio(_ d: Data) {
+        bytesSent += d.count
         sendJSON(["realtimeInput": ["audio": ["data": d.base64EncodedString(), "mimeType": "audio/pcm;rate=16000"]]])
     }
 
@@ -621,6 +721,18 @@ final class LiveSession {
 
     private func handle(_ j: [String: Any]) {
         lock.lock(); defer { lock.unlock() }
+        if let um = j["usageMetadata"] as? [String: Any] {
+            hasUsage = true
+            if let p = um["promptTokenCount"] as? Int { usagePrompt = p }
+            if let o = (um["candidatesTokenCount"] as? Int) ?? (um["responseTokenCount"] as? Int) { usageOutput = o }
+            if let t = um["thoughtsTokenCount"] as? Int { usageThinking = t }
+            if let details = um["promptTokensDetails"] as? [[String: Any]] {
+                let a = details.reduce(0) { sum, d in
+                    (d["modality"] as? String)?.uppercased() == "AUDIO" ? sum + (d["tokenCount"] as? Int ?? 0) : sum
+                }
+                if a > 0 { usageAudio = a }
+            }
+        }
         if j["setupComplete"] != nil {
             ready = true
             for p in pending { sendAudio(p) }
@@ -686,6 +798,7 @@ final class LiveSession {
             bad = failed && text.isEmpty
         }
         let t = task; task = nil
+        recordUsageLocked(transcript: bad ? "" : text, isTranslate: flushTranslate)
         lock.unlock()
         t?.cancel(with: .normalClosure, reason: nil)
         return bad ? nil : text
@@ -693,8 +806,31 @@ final class LiveSession {
 
     /// Drops the session without waiting for a transcript (accidental taps).
     func cancel() {
-        lock.lock(); ended = true; let t = task; task = nil; lock.unlock()
+        lock.lock(); ended = true; let t = task; task = nil
+        recordUsageLocked(transcript: "", isTranslate: !translateTo.isEmpty)
+        lock.unlock()
         t?.cancel(with: .normalClosure, reason: nil)
+    }
+
+    private func recordUsageLocked(transcript: String, isTranslate: Bool) {
+        guard !recorded else { return }
+        recorded = true
+        let secs = Double(bytesSent) / 32000.0
+        guard secs > 0 || hasUsage || !transcript.isEmpty else { return }
+        let audioTok = (hasUsage && usageAudio > 0) ? usageAudio : Int((secs * 25.0).rounded())
+        let promptTok = (hasUsage && usagePrompt > 0) ? usagePrompt : audioTok
+        let outTok = (hasUsage && usageOutput > 0) ? usageOutput : (transcript.isEmpty ? 0 : max(1, transcript.count / 4))
+        let thinkTok = hasUsage ? usageThinking : 0
+        UsageStore.record(UsageEvent(
+            date: Date(),
+            kind: isTranslate ? "translate" : "transcribe",
+            model: activeModel,
+            promptTokens: promptTok,
+            audioTokens: audioTok,
+            outputTokens: outTok,
+            thinkingTokens: thinkTok,
+            audioSeconds: secs
+        ))
     }
 }
 
@@ -976,6 +1112,231 @@ enum HistoryStore {
     }
 }
 
+// MARK: - Usage & Pricing
+
+struct UsageEvent: Codable {
+    let date: Date
+    let kind: String   // dictation, polish, translate, transcribe
+    let model: String
+    let promptTokens: Int
+    let audioTokens: Int
+    let outputTokens: Int
+    let thinkingTokens: Int
+    let audioSeconds: Double
+}
+
+enum Pricing {
+    struct Rate {
+        let inputTextPerM: Double
+        let inputAudioPerM: Double
+        let outputPerM: Double
+    }
+
+    private static let switch2027: Date = {
+        var c = DateComponents()
+        c.year = 2027; c.month = 1; c.day = 1
+        c.timeZone = TimeZone(secondsFromGMT: 0)
+        return Calendar(identifier: .gregorian).date(from: c)!
+    }()
+
+    static func rate(for model: String, on date: Date) -> Rate? {
+        switch model {
+        case "gemini-4-live":
+            return Rate(inputTextPerM: 0.75, inputAudioPerM: 3.00, outputPerM: 4.50)
+        case "gemini-4-live-translate":
+            return Rate(inputTextPerM: 3.50, inputAudioPerM: 3.50, outputPerM: 21.00)
+        case "gemini-3.5-transcribe-live":
+            return Rate(inputTextPerM: 3.50, inputAudioPerM: 3.50, outputPerM: 21.00)
+        case "gemini-4-hydrogen":
+            return Rate(inputTextPerM: 1.50, inputAudioPerM: 1.50, outputPerM: 7.50)
+        case "gemini-3.8-flash", "gemini-3.6-flash":
+            if date >= switch2027 {
+                return Rate(inputTextPerM: 1.50, inputAudioPerM: 1.50, outputPerM: 7.50)
+            } else {
+                return Rate(inputTextPerM: 0.75, inputAudioPerM: 0.75, outputPerM: 3.75)
+            }
+        case "gemini-3.5-flash-lite":
+            return Rate(inputTextPerM: 0.30, inputAudioPerM: 0.30, outputPerM: 2.50)
+        default:
+            return nil
+        }
+    }
+
+    static func cost(for e: UsageEvent) -> Double? {
+        guard let r = rate(for: e.model, on: e.date) else { return nil }
+        let textIn = max(0, e.promptTokens - e.audioTokens)
+        let audioIn = max(0, e.audioTokens)
+        let out = max(0, e.outputTokens + e.thinkingTokens)
+        return (Double(textIn) * r.inputTextPerM
+              + Double(audioIn) * r.inputAudioPerM
+              + Double(out) * r.outputPerM) / 1_000_000.0
+    }
+}
+
+enum UsagePeriod: String, CaseIterable, Identifiable {
+    case today = "Today"
+    case month = "This month"
+    case all = "All time"
+    var id: String { rawValue }
+}
+
+enum UsageStore {
+    static let path = Config.dir + "/usage.jsonl"
+    private static let queue = DispatchQueue(label: "dscribe.usage")
+    private static let retentionDays: TimeInterval = 400 * 86400
+
+    struct ModelSummary: Identifiable {
+        let model: String
+        let requests: Int
+        let inputTokens: Int
+        let outputTokens: Int
+        let cost: Double?
+        var id: String { model }
+    }
+
+    struct PeriodSummary {
+        let requests: Int
+        let inputTokens: Int
+        let outputTokens: Int
+        let audioSeconds: Double
+        let cost: Double
+        let hasUnknownCost: Bool
+        let byModel: [ModelSummary]
+        static let empty = PeriodSummary(requests: 0, inputTokens: 0, outputTokens: 0, audioSeconds: 0, cost: 0, hasUnknownCost: false, byModel: [])
+    }
+
+    struct UsageSnapshot {
+        let today: PeriodSummary
+        let month: PeriodSummary
+        let all: PeriodSummary
+        let abandonedThisMonth: Int
+        static let empty = UsageSnapshot(today: .empty, month: .empty, all: .empty, abandonedThisMonth: 0)
+        func summary(for period: UsagePeriod) -> PeriodSummary {
+            switch period { case .today: return today; case .month: return month; case .all: return all }
+        }
+    }
+
+    private static func abandonedKey(for date: Date) -> String {
+        let c = Calendar.current.dateComponents([.year, .month], from: date)
+        return String(format: "abandonedRequests_%04d-%02d", c.year ?? 0, c.month ?? 0)
+    }
+
+    static func record(_ e: UsageEvent) {
+        queue.async {
+            let enc = JSONEncoder(); enc.dateEncodingStrategy = .iso8601
+            guard var line = try? enc.encode(e) else { return }
+            line.append(contentsOf: "\n".utf8)
+            let fm = FileManager.default
+            if !fm.fileExists(atPath: path) {
+                try? fm.createDirectory(atPath: Config.dir, withIntermediateDirectories: true)
+                fm.createFile(atPath: path, contents: nil, attributes: [.posixPermissions: 0o600])
+            }
+            if let fh = FileHandle(forWritingAtPath: path) {
+                _ = fh.seekToEndOfFile()
+                try? fh.write(contentsOf: line)
+                try? fh.close()
+            }
+        }
+    }
+
+    static func recordAbandoned(on date: Date = Date()) {
+        let key = abandonedKey(for: date)
+        queue.async {
+            let cur = UserDefaults.standard.integer(forKey: key)
+            UserDefaults.standard.set(cur + 1, forKey: key)
+        }
+    }
+
+    static func reset(now: Date = Date()) {
+        queue.async {
+            try? FileManager.default.removeItem(atPath: path)
+            for key in UserDefaults.standard.dictionaryRepresentation().keys where key.hasPrefix("abandonedRequests_") {
+                UserDefaults.standard.removeObject(forKey: key)
+            }
+            UserDefaults.standard.removeObject(forKey: abandonedKey(for: now))
+        }
+    }
+
+    static func ensureFileExists() {
+        queue.sync {
+            let fm = FileManager.default
+            if !fm.fileExists(atPath: path) {
+                try? fm.createDirectory(atPath: Config.dir, withIntermediateDirectories: true)
+                fm.createFile(atPath: path, contents: nil, attributes: [.posixPermissions: 0o600])
+            }
+        }
+    }
+
+    static func loadSnapshot(completion: @escaping (UsageSnapshot) -> Void) {
+        queue.async {
+            let now = Date()
+            let cutoff = now.addingTimeInterval(-retentionDays)
+            var events: [UsageEvent] = []
+            if let s = try? String(contentsOfFile: path, encoding: .utf8) {
+                let dec = JSONDecoder(); dec.dateDecodingStrategy = .iso8601
+                let lines = s.split(separator: "\n")
+                var keptLines: [Substring] = []
+                var pruned = false
+                for raw in lines {
+                    guard let e = try? dec.decode(UsageEvent.self, from: Data(raw.utf8)) else { pruned = true; continue }
+                    if e.date >= cutoff {
+                        events.append(e)
+                        keptLines.append(raw)
+                    } else {
+                        pruned = true
+                    }
+                }
+                if pruned {
+                    let body = keptLines.isEmpty ? "" : keptLines.joined(separator: "\n") + "\n"
+                    try? body.write(toFile: path, atomically: true, encoding: .utf8)
+                    try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: path)
+                }
+            }
+            let cal = Calendar.current
+            let monthComps = cal.dateComponents([.year, .month], from: now)
+            let todayEvents = events.filter { cal.isDateInToday($0.date) }
+            let monthEvents = events.filter {
+                let c = cal.dateComponents([.year, .month], from: $0.date)
+                return c.year == monthComps.year && c.month == monthComps.month
+            }
+            let abandoned = UserDefaults.standard.integer(forKey: abandonedKey(for: now))
+            let snap = UsageSnapshot(
+                today: aggregate(todayEvents),
+                month: aggregate(monthEvents),
+                all: aggregate(events),
+                abandonedThisMonth: abandoned
+            )
+            completion(snap)
+        }
+    }
+
+    private static func aggregate(_ events: [UsageEvent]) -> PeriodSummary {
+        guard !events.isEmpty else { return .empty }
+        var reqs = 0, inTok = 0, outTok = 0, audioSec = 0.0, totalCost = 0.0, unknown = false
+        var models: [String: (reqs: Int, inTok: Int, outTok: Int, cost: Double, unknown: Bool)] = [:]
+        for e in events {
+            let eIn = max(e.promptTokens, e.audioTokens)
+            let eOut = e.outputTokens + e.thinkingTokens
+            let c = Pricing.cost(for: e)
+            reqs += 1; inTok += eIn; outTok += eOut; audioSec += e.audioSeconds
+            if let c { totalCost += c } else { unknown = true }
+            var m = models[e.model] ?? (0, 0, 0, 0.0, false)
+            m.reqs += 1; m.inTok += eIn; m.outTok += eOut
+            if let c { m.cost += c } else { m.unknown = true }
+            models[e.model] = m
+        }
+        let mapped: [ModelSummary] = models.map { pair in
+            let m = pair.value
+            return ModelSummary(model: pair.key, requests: m.reqs, inputTokens: m.inTok, outputTokens: m.outTok, cost: (m.unknown && m.cost == 0) ? nil : m.cost)
+        }
+        let breakdown = mapped.sorted { a, b in
+            let ca = a.cost ?? -1, cb = b.cost ?? -1
+            return ca != cb ? ca > cb : a.requests > b.requests
+        }
+        return PeriodSummary(requests: reqs, inputTokens: inTok, outputTokens: outTok, audioSeconds: audioSec, cost: totalCost, hasUnknownCost: unknown, byModel: breakdown)
+    }
+}
+
 // MARK: - UI state
 
 final class AppState: ObservableObject {
@@ -998,12 +1359,14 @@ final class AppState: ObservableObject {
     @Published var style: DictationStyle = DictationStyle(rawValue: UserDefaults.standard.string(forKey: "style") ?? "") ?? .clean { didSet { UserDefaults.standard.set(style.rawValue, forKey: "style") } }
     @Published var micGain: String = UserDefaults.standard.string(forKey: "micGain") ?? "auto" { didSet { UserDefaults.standard.set(micGain, forKey: "micGain") } }
     @Published var polishPresets: [PolishPreset] = PolishPreset.load() { didSet { PolishPreset.save(polishPresets) } }
+    @Published var usage: UsageStore.UsageSnapshot = .empty
     init() { history = saveHistory ? HistoryStore.load() : [] }
 
     func refresh() {
         keySource = Config.lookup()?.source
         mic = AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
         ax = AXIsProcessTrusted()
+        UsageStore.loadSnapshot { snap in DispatchQueue.main.async { self.usage = snap } }
     }
     func add(text: String, model: String, app: String? = nil) {
         let e = Entry(date: Date(), text: text, model: model, app: app)
@@ -1013,6 +1376,7 @@ final class AppState: ObservableObject {
         lastError = nil
     }
     func clearHistory() { history = []; HistoryStore.clear() }
+    func resetUsage() { UsageStore.reset(); usage = .empty }
     func resetPolishPresets() { polishPresets = PolishPreset.defaults }
     var ready: Bool { keySource != nil && mic && ax }
 }
@@ -1041,6 +1405,8 @@ struct MainView: View {
     @State private var tryText = ""
     @State private var historyQuery = ""
     @State private var confirmClear = false
+    @State private var usagePeriod: UsagePeriod = .month
+    @State private var confirmResetUsage = false
     let timer = Timer.publish(every: 1.5, on: .main, in: .common).autoconnect()
 
     var body: some View {
@@ -1187,6 +1553,51 @@ struct MainView: View {
                     }.padding(6).frame(maxWidth: .infinity, alignment: .leading)
                 }
 
+                GroupBox(label: Text("Usage").font(.system(size: 12, weight: .semibold))) {
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack(spacing: 12) {
+                            usageColumn("Today", st.usage.today)
+                            Divider()
+                            usageColumn("This month", st.usage.month)
+                            Divider()
+                            usageColumn("All time", st.usage.all)
+                        }
+                        Divider()
+                        Picker("", selection: $usagePeriod) {
+                            ForEach(UsagePeriod.allCases) { Text($0.rawValue).tag($0) }
+                        }.pickerStyle(.segmented)
+                        let breakdown = st.usage.summary(for: usagePeriod).byModel
+                        if breakdown.isEmpty {
+                            Text("No usage recorded yet.").font(.system(size: 11)).foregroundColor(.secondary)
+                        } else {
+                            VStack(alignment: .leading, spacing: 4) {
+                                ForEach(breakdown) { m in
+                                    HStack {
+                                        Text(m.model).font(.system(size: 11, weight: .medium)).lineLimit(1)
+                                        Spacer()
+                                        Text("\(m.requests) req").font(.system(size: 11)).foregroundColor(.secondary).monospacedDigit()
+                                        Text("\(formatTokens(m.inputTokens + m.outputTokens)) tok").font(.system(size: 11)).foregroundColor(.secondary).monospacedDigit().frame(width: 72, alignment: .trailing)
+                                        Text(m.cost.map { formatCost($0) } ?? "—").font(.system(size: 11, weight: .semibold)).monospacedDigit().frame(width: 58, alignment: .trailing)
+                                    }
+                                }
+                            }
+                        }
+                        Text("You're on the Gemini free tier, so you aren't charged. Estimated from real token counts at Google's paid-tier prices (Dec 2026). Timed-out or cancelled requests: \(st.usage.abandonedThisMonth) this month (may also be billed).")
+                            .font(.system(size: 10)).foregroundColor(.secondary)
+                        HStack {
+                            Button("Open usage file") {
+                                UsageStore.ensureFileExists()
+                                NSWorkspace.shared.open(URL(fileURLWithPath: UsageStore.path))
+                            }
+                            Button("Reset usage") { confirmResetUsage = true }
+                                .confirmationDialog("Reset all recorded usage?", isPresented: $confirmResetUsage) {
+                                    Button("Reset", role: .destructive) { st.resetUsage() }
+                                }
+                            Spacer()
+                        }
+                    }.padding(6).frame(maxWidth: .infinity, alignment: .leading)
+                }
+
                 UpdatesBox()
 
                 HStack {
@@ -1218,6 +1629,28 @@ struct MainView: View {
         let when = Calendar.current.isDateInToday(e.date) ? e.date.formatted(date: .omitted, time: .shortened) : e.date.formatted(date: .abbreviated, time: .shortened)
         let parts: [String?] = [when, e.app, e.model]
         return parts.compactMap { $0 }.joined(separator: " · ")
+    }
+
+    private func usageColumn(_ title: String, _ s: UsageStore.PeriodSummary) -> some View {
+        let costText = (s.requests > 0 && s.cost == 0 && s.hasUnknownCost) ? "—" : formatCost(s.cost)
+        return VStack(alignment: .leading, spacing: 3) {
+            Text(title).font(.system(size: 11, weight: .semibold)).foregroundColor(.secondary)
+            Text(costText).font(.system(size: 20, weight: .bold, design: .rounded)).monospacedDigit()
+            Text("\(s.requests) \(s.requests == 1 ? "dictation" : "dictations") · \(formatTokens(s.inputTokens + s.outputTokens)) tok")
+                .font(.system(size: 10)).foregroundColor(.secondary).monospacedDigit()
+            Text(String(format: "%.1f min audio", s.audioSeconds / 60.0))
+                .font(.system(size: 10)).foregroundColor(.secondary).monospacedDigit()
+        }.frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func formatCost(_ c: Double) -> String {
+        c >= 0.01 || c == 0 ? String(format: "$%.2f", c) : String(format: "$%.4f", c)
+    }
+
+    private func formatTokens(_ n: Int) -> String {
+        if n >= 1_000_000 { return String(format: "%.1fM", Double(n) / 1_000_000.0) }
+        if n >= 1_000 { return String(format: "%.1fk", Double(n) / 1_000.0) }
+        return "\(n)"
     }
 
     func saveKey() {

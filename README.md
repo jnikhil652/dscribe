@@ -1,7 +1,7 @@
 <h1 align="center">DScribe</h1>
 <p align="center"><b>Push-to-talk voice dictation for macOS, powered by Gemini.</b><br>
 Hold a key, speak, release — clean, punctuated text appears in whatever app you're typing in.<br>
-An open-source alternative to Wispr Flow. Free to run: transcription uses a free Gemini model.</p>
+An open-source alternative to Wispr Flow. Free on the Gemini API free tier; the Usage panel shows what it would cost on the paid tier.</p>
 
 <p align="center"><a href="https://github.com/jnikhil652/dscribe/releases/latest/download/DScribe.dmg"><b>⬇ Download DScribe.dmg</b></a> · macOS 13+ · Apple Silicon &amp; Intel</p>
 
@@ -23,6 +23,7 @@ An open-source alternative to Wispr Flow. Free to run: transcription uses a free
 - Personal dictionary for names and jargon: `~/.dscribe/dictionary.txt`. Phonetic matching also rewrites sound-alikes to the dictionary spelling (f/ph, c/k, Mac/Mc, split or merged words, e.g. "Git Hub" → "GitHub").
 - **Snippets.** Say a trigger phrase and DScribe pastes its expansion. Define them in `~/.dscribe/snippets.txt`, one `trigger => expansion` per line, e.g. `my calendly => https://calendly.com/your-name/30min`. Triggers also work mid-sentence; *Edit Snippets…* opens the file.
 - **Saved, searchable history.** Dictations are saved to `~/.dscribe/history.jsonl` (pruned to the newest 2000) and can be searched in the app window's *History* panel.
+- **Usage meter.** The app window's *Usage* panel shows **Today** / **This month** / **All time** estimated costs from real token counts at Google's paid-tier prices (free tier is not charged), a per-model breakdown, and the monthly count of cancelled or timed-out requests. Logs are stored locally in `~/.dscribe/usage.jsonl` (*Open usage file* / *Reset usage*).
 - **Auto-updates** from GitHub Releases: checks at launch and every 6 hours and pops up *"A new version is available"* with the release notes (**Install & Relaunch**, **Remind Me Later**, **Skip This Version**). Installing verifies the download's SHA-256 and code signature, swaps the app in place and relaunches (waiting until you're not dictating), then shows what's new. Prefer no popup? Turn on *Install updates silently* in the app window's *Updates* panel. *Check for Updates…* is in the menu bar.
 - Dark app window with setup checks (API key, Microphone, Accessibility), a "try it" box and dictation history; it also lives in the menu bar after you close the window.
 
@@ -45,19 +46,19 @@ An open-source alternative to Wispr Flow. Free to run: transcription uses a free
 |---|---|---|
 | Live speech-to-text while you hold the key | `gemini-4-live` (fallback: `gemini-3.5-transcribe-live`) | Streams audio over a WebSocket; falls back automatically if the live stream fails |
 | Live translation (when *Translate to* is set) | `gemini-4-live-translate` | Streams audio and translates directly; falls back to batch transcribe + cleanup translation |
-| Cleanup, Polish (`⌥1`–`⌥3`, `⌃⌥P`), and Edit mode | `gemini-4-hydrogen` → `gemini-3.8-flash` → `gemini-3.6-flash` → `gemini-3.5-flash-lite` | Text-only; per-model timeouts (5s first, 3s middle, 6s last) |
+| Cleanup, Polish (`⌥1`–`⌥3`, `⌃⌥P`), and Edit mode | `gemini-4-hydrogen` ⚡ `gemini-3.5-flash-lite` (fallback: `gemini-3.8-flash` → `gemini-3.6-flash`) | Text-only; races first and last model (hedge after 2.5 s or on primary failure, first wins, other cancelled); per-model timeouts (8s first, 3s middle, 6s last) |
 | Short dictations (1–2 words) | none (skipped) | Saves ~1s; `DSCRIBE_SHORT_SKIP_WORDS` |
-| Fallback if the live connection fails | Same text model chain, audio upload | Batch mode; per-model timeouts (8s preferred, 30s last) |
+| Fallback if the live connection fails | Same text model chain, audio upload | Batch mode; races first and last model; per-model timeouts (12s first, 8s middle, 30s last) |
 
 The cleanup step also receives the text around your cursor (and the selection in edit mode).
 
-Typical latency after releasing the key is ~2 seconds.
+Typical latency after releasing the key is ~1–3 s for short dictations and ~3–6 s for long dictations.
 
 ### Models & overrides
 
-The text chain tries `gemini-4-hydrogen` → `gemini-3.8-flash` → `gemini-3.6-flash` → `gemini-3.5-flash-lite` in order, using `low` thinking for `gemini-4-*` and `gemini-3.8-*` and `minimal` for smaller flash models (retrying without `thinkingConfig` if a model rejects the thinking level).
+Cleanup and Polish race the first model (`gemini-4-hydrogen`) against the last (`gemini-3.5-flash-lite`): the hedge starts after 2.5 s (or immediately if the primary fails), the first answer wins, and the other is cancelled. `gemini-3.8-flash` and `gemini-3.6-flash` are tried in order only as a last resort if both fail. Requests use `low` thinking for `gemini-4-*` and `gemini-3.8-*` and `minimal` for smaller flash models (retrying without `thinkingConfig` if a model rejects the thinking level).
 
-To override the text model chain, put model names in `~/.dscribe/models` (one per line or comma-separated) or set `DSCRIBE_MODELS` (comma-separated). `DSCRIBE_LIVE_MODEL` and `DSCRIBE_TRANSLATE_MODEL` override the live streaming and live translation models.
+`DSCRIBE_HEDGE_MS` overrides the hedge delay in milliseconds (default `2500` = 2.5 s; `0` disables racing and tries models sequentially). To override the text model chain, put model names in `~/.dscribe/models` (one per line or comma-separated) or set `DSCRIBE_MODELS` (comma-separated). `DSCRIBE_LIVE_MODEL` and `DSCRIBE_TRANSLATE_MODEL` override the live streaming and live translation models.
 
 ## Privacy
 
