@@ -700,11 +700,99 @@ final class LiveSession {
 
 // MARK: - Recorder (16 kHz mono PCM16 WAV)
 
+struct AudioGain {
+    static let targetRms: Float = 0.1           // -20 dBFS
+    static let gateRms: Float = 0.00177828      // -55 dBFS noise gate
+    static let minGain: Float = 1.0
+    static let maxGain: Float = 10.0            // +20 dB max
+    static let limitThreshold: Float = 0.70795  // -3 dBFS soft knee start
+    static let limitCeiling: Float = 0.98       // -0.17 dBFS, strictly below 0 dBFS
+
+    var gain: Float = 3.0
+    var speechLevel: Float = 0.1 / 3.0
+
+    static func rms(_ samples: UnsafePointer<Int16>, count: Int) -> Float {
+        guard count > 0 else { return 0 }
+        var sumSq: Float = 0
+        for i in 0..<count {
+            let x = Float(samples[i]) / 32768.0
+            sumSq += x * x
+        }
+        return sqrtf(sumSq / Float(count))
+    }
+
+    static func dbfs(_ linear: Float) -> Float {
+        20.0 * log10f(max(linear, 1e-9))
+    }
+
+    static func softLimit(_ x: Float) -> Float {
+        let ax = abs(x)
+        if ax <= limitThreshold { return x }
+        let head = limitCeiling - limitThreshold
+        let y = limitThreshold + head * tanhf((ax - limitThreshold) / head)
+        return x < 0 ? -y : y
+    }
+
+    /// Applies gain + soft limiter in place and returns normalized meter level (0...1 over -50...-10 dBFS).
+    mutating func process(_ samples: UnsafeMutablePointer<Int16>, count: Int, mode: String, sampleRate: Float = 16000) -> Float {
+        guard count > 0 else { return 0 }
+        let inRms = Self.rms(samples, count: count)
+
+        let startGain: Float
+        let endGain: Float
+        let applyLimiter: Bool
+
+        switch mode {
+        case "off":
+            startGain = 1.0; endGain = 1.0; applyLimiter = false
+        case "+6 dB":
+            startGain = 1.9952623; endGain = startGain; applyLimiter = true
+        case "+12 dB":
+            startGain = 3.9810717; endGain = startGain; applyLimiter = true
+        default: // "auto"
+            applyLimiter = true
+            startGain = gain
+            let dt = Float(count) / sampleRate
+            if inRms > Self.gateRms {
+                let levelTau: Float = inRms > speechLevel ? 0.03 : 0.15
+                let levelAlpha = 1.0 - expf(-dt / levelTau)
+                speechLevel += levelAlpha * (inRms - speechLevel)
+                let desired = min(Self.maxGain, max(Self.minGain, Self.targetRms / max(speechLevel, 1e-6)))
+                let gainTau: Float = desired < gain ? 0.05 : 0.40
+                let gainAlpha = 1.0 - expf(-dt / gainTau)
+                gain += gainAlpha * (desired - gain)
+            }
+            endGain = gain
+        }
+
+        if startGain != 1.0 || endGain != 1.0 || applyLimiter {
+            let denom = count > 1 ? Float(count - 1) : 1.0
+            let step = (endGain - startGain) / denom
+            var sumSq: Float = 0
+            for i in 0..<count {
+                let g = startGain + step * Float(i)
+                var y = (Float(samples[i]) / 32768.0) * g
+                if applyLimiter { y = Self.softLimit(y) }
+                sumSq += y * y
+                let scaled = (y * 32767.0).rounded()
+                samples[i] = Int16(max(-32767.0, min(32767.0, scaled)))
+            }
+            let outRms = sqrtf(sumSq / Float(count))
+            return max(0, min(1, (Self.dbfs(outRms) + 50.0) / 40.0))
+        } else {
+            return max(0, min(1, (Self.dbfs(inRms) + 50.0) / 40.0))
+        }
+    }
+}
+
 final class Recorder {
     private let engine = AVAudioEngine()
     private var converter: AVAudioConverter?
     private var pcm = Data()
     private let lock = NSLock()
+    private var agc = AudioGain()
+    private var lastGain: Float = 3.0
+    private var gainMode = "auto"
     private(set) var recording = false
     var onLevel: ((Float) -> Void)?
     var onChunk: ((Data) -> Void)?
@@ -712,6 +800,8 @@ final class Recorder {
 
     func start() throws {
         lock.lock(); pcm = Data(); lock.unlock()
+        gainMode = UserDefaults.standard.string(forKey: "micGain") ?? "auto"
+        agc = AudioGain(gain: lastGain, speechLevel: AudioGain.targetRms / lastGain)
         let input = engine.inputNode
         let fmt = input.outputFormat(forBus: 0)
         converter = AVAudioConverter(from: fmt, to: target)
@@ -729,9 +819,8 @@ final class Recorder {
             }
             guard err == nil, let ch = out.int16ChannelData else { return }
             let n = Int(out.frameLength)
-            var peak: Int16 = 0
-            for k in 0..<n { peak = max(peak, abs(ch[0][k] == Int16.min ? Int16.max : ch[0][k])) }
-            self.onLevel?(Float(peak) / 32767)
+            let level = self.agc.process(ch[0], count: n, mode: self.gainMode)
+            self.onLevel?(level)
             let chunk = Data(bytes: ch[0], count: n * 2)
             self.lock.lock(); self.pcm.append(chunk); self.lock.unlock()
             self.onChunk?(chunk)
@@ -746,6 +835,7 @@ final class Recorder {
         engine.inputNode.removeTap(onBus: 0)
         engine.stop()
         recording = false
+        lastGain = agc.gain
         lock.lock(); let d = pcm; lock.unlock()
         return (Recorder.wav(pcm16: d), Double(d.count) / 2 / 16000)
     }
@@ -906,6 +996,7 @@ final class AppState: ObservableObject {
     @Published var handsFreeEnabled: Bool = UserDefaults.standard.object(forKey: "handsFree") as? Bool ?? true { didSet { UserDefaults.standard.set(handsFreeEnabled, forKey: "handsFree") } }
     @Published var translateTo: String = UserDefaults.standard.string(forKey: "translateTo") ?? "" { didSet { UserDefaults.standard.set(translateTo, forKey: "translateTo") } }
     @Published var style: DictationStyle = DictationStyle(rawValue: UserDefaults.standard.string(forKey: "style") ?? "") ?? .clean { didSet { UserDefaults.standard.set(style.rawValue, forKey: "style") } }
+    @Published var micGain: String = UserDefaults.standard.string(forKey: "micGain") ?? "auto" { didSet { UserDefaults.standard.set(micGain, forKey: "micGain") } }
     @Published var polishPresets: [PolishPreset] = PolishPreset.load() { didSet { PolishPreset.save(polishPresets) } }
     init() { history = saveHistory ? HistoryStore.load() : [] }
 
@@ -1011,6 +1102,14 @@ struct MainView: View {
                             ForEach(DictationStyle.allCases, id: \.self) { Text($0.label).tag($0) }
                         }.pickerStyle(.segmented)
                         Text(Config.verbatimOverride ? "Overridden to Verbatim by ~/.dscribe/verbatim or DSCRIBE_VERBATIM=1." : st.style.description).font(.system(size: 11)).foregroundColor(.secondary)
+                        Divider().padding(.vertical, 2)
+                        Picker("Mic level", selection: $st.micGain) {
+                            Text("Auto").tag("auto")
+                            Text("Off").tag("off")
+                            Text("+6 dB").tag("+6 dB")
+                            Text("+12 dB").tag("+12 dB")
+                        }.pickerStyle(.segmented)
+                        Text("Auto boosts quiet speech so Gemini hears you clearly.").font(.system(size: 11)).foregroundColor(.secondary)
                     }.padding(6)
                 }
 
@@ -1686,7 +1785,7 @@ final class HUD {
 
     func level(_ l: Float) {
         DispatchQueue.main.async {
-            self.targetLevel = CGFloat(min(1, max(0, l * 2.2)))
+            self.targetLevel = CGFloat(min(1, max(0, l)))
         }
     }
 
