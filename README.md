@@ -9,15 +9,19 @@ An open-source alternative to Wispr Flow. Free to run: transcription uses a free
 
 - **Hold the hotkey, talk, release** — the text is pasted into the focused app. The hotkey is Right Option (⌥) by default and can be changed in the app window's *Hotkey* panel to Right/Left ⌥, Right ⌘, Right ⌃, Right ⇧ or fn.
 - **Hands-free.** Double-tap the hotkey to keep recording without holding it; press it again to stop and paste. A 10-minute safety stop ends a forgotten session. On by default; turn it off in the *Hotkey* panel.
-- Removes filler words and stutters ("um", "the the").
-- Applies self-corrections: *"3 pm, no wait, 4 pm"* → *"4 PM"*.
-- Adds punctuation and capitalization; matches tone to the frontmost app (casual in chat, literal in code editors).
+- Removes filler words and stutters ("um", "the the"), applies self-corrections (*"3 pm, no wait, 4 pm"* → *"4 PM"*), and adds punctuation and capitalization matching the frontmost app's tone (casual in chat, literal in code editors).
+- **Dictation styles.** Choose **Verbatim**, **Clean** (default), or **Rambler** in the app window's *Hotkey* panel:
+  - *Verbatim* keeps every word as spoken (including fillers and self-corrections), adding only punctuation and capitalization. `touch ~/.dscribe/verbatim` (or `DSCRIBE_VERBATIM=1`) forces Verbatim.
+  - *Clean* removes fillers/stutters and applies self-corrections.
+  - *Rambler* tightens rambling speech into concise, well-formed sentences, merges repeated ideas, drops abandoned tangents, and splits long dictations (> ~60 words) into short paragraphs or lists while keeping every fact, tone, and code-switched word.
+- **Translate to.** Pick a target language in the *Hotkey* panel (English, Hindi, Marathi, Spanish, French, German, Japanese, Portuguese, Arabic, or Chinese (Simplified)) to speak in any language and have DScribe type the translation using `gemini-4-live-translate` (not applied in Edit mode).
+- **Polish (`⌃⌥P`).** Select text in any app and press `⌃⌥P` (or choose *Polish Selection* from the menu bar) to rewrite it in place for clarity, grammar, spelling, and punctuation while preserving meaning, tone, language, formatting, and code. Reads the selection via Accessibility and falls back to `⌘C` in Electron/web apps, restoring your previous clipboard afterward.
+- **Flow Bar.** A floating dark pill at the bottom center of the active screen shows a 9-bar live audio waveform while listening (expanding with a label for hands-free or translation), shimmers while processing, and displays status (*Done*, *Edited*, *Polished*) before fading out.
 - **Cursor-aware.** Reads the text around your cursor, so new dictation matches what's already there: capitalization, names, language and tone. A space is added automatically when you continue a word.
-- **Edit mode.** Select text, hold the hotkey (Right Option by default) and say what to do with it: *"make this more formal"* or *"translate to Hindi"*. The selection is replaced with the edited text and the HUD shows *Edited*. Plain dictation still replaces the selection with your words.
+- **Edit mode.** Select text, hold the hotkey (Right Option by default) and say what to do with it: *"make this more formal"* or *"translate to Hindi"*. The selection is replaced with the edited text and the Flow Bar shows *Edited*. Plain dictation still replaces the selection with your words.
 - Personal dictionary for names and jargon: `~/.dscribe/dictionary.txt`. Phonetic matching also rewrites sound-alikes to the dictionary spelling (f/ph, c/k, Mac/Mc, split or merged words, e.g. "Git Hub" → "GitHub").
 - **Snippets.** Say a trigger phrase and DScribe pastes its expansion. Define them in `~/.dscribe/snippets.txt`, one `trigger => expansion` per line, e.g. `my calendly => https://calendly.com/your-name/30min`. Triggers also work mid-sentence; *Edit Snippets…* opens the file.
 - **Saved, searchable history.** Dictations are saved to `~/.dscribe/history.jsonl` (pruned to the newest 2000) and can be searched in the app window's *History* panel.
-- **Verbatim mode.** `touch ~/.dscribe/verbatim` (or `DSCRIBE_VERBATIM=1`) keeps every word: no filler removal or rephrasing, only punctuation and capitalization. Remove the file to turn it off.
 - **Auto-updates** from GitHub Releases: checks at launch and every 6 hours and pops up *"A new version is available"* with the release notes (**Install & Relaunch**, **Remind Me Later**, **Skip This Version**). Installing verifies the download's SHA-256 and code signature, swaps the app in place and relaunches (waiting until you're not dictating), then shows what's new. Prefer no popup? Turn on *Install updates silently* in the app window's *Updates* panel. *Check for Updates…* is in the menu bar.
 - Dark app window with setup checks (API key, Microphone, Accessibility), a "try it" box and dictation history; it also lives in the menu bar after you close the window.
 
@@ -38,25 +42,21 @@ An open-source alternative to Wispr Flow. Free to run: transcription uses a free
 
 | Step | Model | Notes |
 |---|---|---|
-| Live speech-to-text while you hold the key | `gemini-3.5-transcribe-live` | Streams audio over a WebSocket; free tier |
-| Cleanup on release (fillers, self-corrections, punctuation, tone) | `gemini-3.5-flash-lite` → `gemini-3.5-flash` | Text-only, ~1s |
+| Live speech-to-text while you hold the key | `gemini-4-live` (fallback: `gemini-3.5-transcribe-live`) | Streams audio over a WebSocket; falls back automatically if the live stream fails |
+| Live translation (when *Translate to* is set) | `gemini-4-live-translate` | Streams audio and translates directly; falls back to batch transcribe + cleanup translation |
+| Cleanup, Polish (`⌃⌥P`), and Edit mode | `gemini-4-hydrogen` → `gemini-3.8-flash` → `gemini-3.6-flash` → `gemini-3.5-flash-lite` | Text-only; per-model timeouts (5s first, 3s middle, 6s last) |
 | Short dictations (1–2 words) | none (skipped) | Saves ~1s; `DSCRIBE_SHORT_SKIP_WORDS` |
-| Fallback if the live connection fails | Same chain, audio upload | Batch mode |
+| Fallback if the live connection fails | Same text model chain, audio upload | Batch mode; per-model timeouts (8s preferred, 30s last) |
 
 The cleanup step also receives the text around your cursor (and the selection in edit mode).
 
 Typical latency after releasing the key is ~2 seconds.
 
-### Using Gemini 3.8
+### Models & overrides
 
-Gemini 3.8 (`gemini-3.8-flash`) is supported but **off by default**: when this was developed it was frequently overloaded or slow (503s/timeouts), which is bad for dictation. To prefer it, put models in `~/.dscribe/models` (one per line, tried in order with short timeouts, falling through on failure):
+The text chain tries `gemini-4-hydrogen` → `gemini-3.8-flash` → `gemini-3.6-flash` → `gemini-3.5-flash-lite` in order, using `low` thinking for `gemini-4-*` and `gemini-3.8-*` and `minimal` for smaller flash models (retrying without `thinkingConfig` if a model rejects the thinking level).
 
-```
-gemini-3.8-flash
-gemini-3.5-flash-lite
-```
-
-`DSCRIBE_MODELS` (comma-separated) and `DSCRIBE_LIVE_MODEL` environment variables override these for testing.
+To override the text model chain, put model names in `~/.dscribe/models` (one per line or comma-separated) or set `DSCRIBE_MODELS` (comma-separated). `DSCRIBE_LIVE_MODEL` and `DSCRIBE_TRANSLATE_MODEL` override the live streaming and live translation models.
 
 ## Privacy
 
