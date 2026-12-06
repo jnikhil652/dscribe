@@ -55,6 +55,44 @@ The cleanup step also receives the text around your cursor (and the selection in
 
 Typical latency after releasing the key is ~1–3 s for short dictations and ~3–6 s for long dictations.
 
+### Architecture
+
+DScribe is one native Swift app (`Sources/main.swift`, AppKit + SwiftUI, no helpers or servers). The path of one dictation:
+
+```
+hotkey down (Right ⌥ by default, or PadKey's ⌥ key from a phone)
+  → Recorder: mic → 16 kHz mono PCM16 → AudioGain (Auto / +6 / +12 dB, soft limiter) → Flow Bar meter
+  → [Only my voice] VoiceGate: 1 s blocks → on-device Core ML speaker embedding → blocks closer to another voice become silence
+  → LiveSession: streams audio to gemini-4-live (or gemini-4-live-translate) over a WebSocket
+  → FocusContext: text around the cursor and the selection, read through Accessibility
+hotkey up
+  → live transcript → Gemini.cleanup (hydrogen ⚡ flash-lite race, cursor context, style, dictionary, snippets)
+     (live failed: batch upload of the same, gated, audio)
+  → Inserter: paste into the frontmost app, then restore the clipboard
+  → HistoryStore (history.jsonl) · UsageStore (usage.jsonl, tokens and paid-tier cost) · Flow Bar "Done" / "Edited"
+```
+
+| Component | Role |
+|---|---|
+| `AppDelegate` | Menu bar item, hotkey monitor (`flagsChanged`), hands-free (double-tap), Polish shortcuts, main window |
+| `Recorder` + `AudioGain` | Mic capture and automatic gain; hands 16 kHz chunks to the gate or straight to the live session |
+| `VoiceGate`, `Voiceprint`, `SpeakerModel` | *Only my voice*: voiceprint from enrollment, per-block speaker matching, model download on first use (macOS 14+) |
+| `LiveSession` / `Gemini` | Live streaming, batch transcribe, cleanup / Polish / edit with the hedged model race |
+| `FocusContext` / `Inserter` | Read the text around the cursor; paste the result |
+| `HUD` | Flow Bar: a Core Animation pill, its 60 fps timer runs only while listening or processing |
+| `UsageStore`, `HistoryStore` | Local JSONL files in `~/.dscribe/` (usage kept 400 days) |
+| `Updater` | GitHub Releases check, DMG download, SHA-256 + signature checks, in-place swap |
+| `MainView` (SwiftUI) | Setup, Hotkey, Only my voice, Polish, Try it, History, Usage, Updates panels |
+
+**Staying lightweight** (about 1.5 MB download, ~50 MB RAM and ~0% CPU while idle):
+
+- The main window refreshes its status every 1.5 s, but writes a value only when it changed; a write of an unchanged value
+  re-renders the whole window.
+- Closing the window drops its SwiftUI view, so a closed window costs nothing; reopening builds a fresh one.
+- The Flow Bar timer stops when the pill hides; the speaker model loads only when *Only my voice* is on.
+- v1.6.0-beta.6 broke these and sat at 85-97% CPU while idle; beta.7 fixed it. Check a UI change against them before a
+  release, and measure with `sample <pid> 2` (look for `layoutIfNeeded` on the main thread).
+
 ### Models & overrides
 
 Cleanup and Polish race the first model (`gemini-4-hydrogen`) against the last (`gemini-3.5-flash-lite`): the hedge starts after 2.5 s (or immediately if the primary fails), the first answer wins, and the other is cancelled. `gemini-3.8-flash` and `gemini-3.6-flash` are tried in order only as a last resort if both fail. Requests use `low` thinking for `gemini-4-*` and `gemini-3.8-*` and `minimal` for smaller flash models (retrying without `thinkingConfig` if a model rejects the thinking level).
