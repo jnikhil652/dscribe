@@ -3,6 +3,8 @@ import SwiftUI
 import Combine
 import AVFoundation
 import ApplicationServices
+import CoreML
+import Accelerate
 
 // MARK: - Config
 
@@ -139,6 +141,21 @@ struct Config {
         ("pt", "Portuguese"), ("ar", "Arabic"), ("zh-CN", "Chinese (Simplified)")
     ]
     static var translateTo: String { UserDefaults.standard.string(forKey: "translateTo") ?? "" }
+    static var onlyMyVoice: Bool {
+        if ProcessInfo.processInfo.environment["DSCRIBE_ONLY_MY_VOICE"] == "1" { return true }
+        return UserDefaults.standard.bool(forKey: "onlyMyVoice")
+    }
+    static var voiceThreshold: Float {
+        let raw: Float
+        if let s = ProcessInfo.processInfo.environment["DSCRIBE_VOICE_THRESHOLD"], let v = Float(s) {
+            raw = v
+        } else if let n = UserDefaults.standard.object(forKey: "voiceThreshold") as? NSNumber {
+            raw = n.floatValue
+        } else {
+            raw = 0.45
+        }
+        return min(0.9, max(0.1, raw))
+    }
     static func translateLanguageName(_ code: String = translateTo) -> String? {
         guard !code.isEmpty else { return nil }
         return translateLanguages.first(where: { $0.code == code })?.name ?? code
@@ -987,6 +1004,456 @@ final class Recorder {
     }
 }
 
+// MARK: - Speaker model
+
+enum SpeakerModel {
+    private static let revision = "7eab74f3463c736418d0eb10296261ae581146c9"
+    private static let baseURL = "https://huggingface.co/FluidInference/speaker-diarization-coreml/resolve/\(revision)/"
+    private static let files = [
+        "FBank.mlmodelc/analytics/coremldata.bin",
+        "FBank.mlmodelc/coremldata.bin",
+        "FBank.mlmodelc/metadata.json",
+        "FBank.mlmodelc/model.mil",
+        "FBank.mlmodelc/weights/weight.bin",
+        "Embedding.mlmodelc/analytics/coremldata.bin",
+        "Embedding.mlmodelc/coremldata.bin",
+        "Embedding.mlmodelc/metadata.json",
+        "Embedding.mlmodelc/model.mil",
+        "Embedding.mlmodelc/weights/weight.bin",
+    ]
+
+    static let dir = Config.dir + "/models/speaker-7eab74f"
+    private static var dirURL: URL { URL(fileURLWithPath: dir) }
+
+    private static let lock = NSLock()
+    private static var fbankModel: MLModel?
+    private static var embeddingModel: MLModel?
+
+    static var isDownloaded: Bool {
+        let fm = FileManager.default
+        return files.allSatisfy { rel in
+            let path = dir + "/" + rel
+            guard let attrs = try? fm.attributesOfItem(atPath: path),
+                  let size = attrs[.size] as? NSNumber else { return false }
+            return size.int64Value > 0
+        }
+    }
+
+    static var diskSizeBytes: Int64 {
+        let fm = FileManager.default
+        return files.reduce(0) { sum, rel in
+            let size = (try? fm.attributesOfItem(atPath: dir + "/" + rel)[.size] as? NSNumber)?.int64Value ?? 0
+            return sum + size
+        }
+    }
+
+    static func download(progress: @escaping (Double) -> Void) async throws {
+        let fm = FileManager.default
+        let modelsDir = URL(fileURLWithPath: Config.dir + "/models")
+        try fm.createDirectory(at: modelsDir, withIntermediateDirectories: true)
+        let tmpDir = modelsDir.appendingPathComponent(".speaker-tmp-\(UUID().uuidString)")
+        try fm.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tmpDir) }
+
+        progress(0)
+        for (idx, rel) in files.enumerated() {
+            guard let url = URL(string: baseURL + rel) else {
+                throw NSError(domain: "SpeakerModel", code: 10, userInfo: [NSLocalizedDescriptionKey: "Invalid URL for \(rel)"])
+            }
+            let (tempFile, resp) = try await URLSession.shared.download(from: url)
+            if let http = resp as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+                try? fm.removeItem(at: tempFile)
+                throw NSError(domain: "SpeakerModel", code: http.statusCode, userInfo: [NSLocalizedDescriptionKey: "HTTP \(http.statusCode) downloading \(rel)"])
+            }
+            let dst = tmpDir.appendingPathComponent(rel)
+            try fm.createDirectory(at: dst.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try fm.moveItem(at: tempFile, to: dst)
+            progress(Double(idx + 1) / Double(files.count))
+        }
+
+        if fm.fileExists(atPath: dir) {
+            try fm.removeItem(at: dirURL)
+        }
+        try fm.moveItem(at: tmpDir, to: dirURL)
+    }
+
+    @available(macOS 14.0, *)
+    static func load() throws {
+        lock.lock()
+        defer { lock.unlock() }
+        if fbankModel != nil && embeddingModel != nil { return }
+
+        let fbankCfg = MLModelConfiguration()
+        fbankCfg.computeUnits = .cpuOnly
+        let fbank = try MLModel(contentsOf: dirURL.appendingPathComponent("FBank.mlmodelc"), configuration: fbankCfg)
+
+        let embCfg = MLModelConfiguration()
+        embCfg.computeUnits = .all
+        let emb = try MLModel(contentsOf: dirURL.appendingPathComponent("Embedding.mlmodelc"), configuration: embCfg)
+
+        fbankModel = fbank
+        embeddingModel = emb
+    }
+
+    @available(macOS 14.0, *)
+    static func embed(_ samples: [Float]) throws -> [Float] {
+        guard !samples.isEmpty else {
+            throw NSError(domain: "SpeakerModel", code: 1, userInfo: [NSLocalizedDescriptionKey: "Empty audio samples"])
+        }
+        try load()
+        lock.lock()
+        let fbank = fbankModel
+        let emb = embeddingModel
+        lock.unlock()
+        guard let fbank, let emb else {
+            throw NSError(domain: "SpeakerModel", code: 2, userInfo: [NSLocalizedDescriptionKey: "Speaker models not loaded"])
+        }
+
+        let targetCount = 160_000
+        var buf = [Float](repeating: 0, count: targetCount)
+        if samples.count >= targetCount {
+            buf.replaceSubrange(0..<targetCount, with: samples.suffix(targetCount))
+        } else {
+            var offset = 0
+            while offset < targetCount {
+                let n = min(samples.count, targetCount - offset)
+                buf.replaceSubrange(offset..<(offset + n), with: samples.prefix(n))
+                offset += n
+            }
+        }
+
+        let audioArr = try MLMultiArray(shape: [1, 1, NSNumber(value: targetCount)], dataType: .float32)
+        let audioPtr = audioArr.dataPointer.assumingMemoryBound(to: Float.self)
+        buf.withUnsafeBufferPointer { src in
+            if let base = src.baseAddress {
+                audioPtr.update(from: base, count: targetCount)
+            }
+        }
+        let fbankIn = try MLDictionaryFeatureProvider(dictionary: ["audio": MLFeatureValue(multiArray: audioArr)])
+        let fbankOut = try fbank.prediction(from: fbankIn)
+        guard let fbankFeatures = fbankOut.featureValue(for: "fbank_features")?.multiArrayValue else {
+            throw NSError(domain: "SpeakerModel", code: 3, userInfo: [NSLocalizedDescriptionKey: "Missing fbank_features output"])
+        }
+
+        let weightsCount = 589
+        let weightsArr = try MLMultiArray(shape: [1, NSNumber(value: weightsCount)], dataType: .float32)
+        let wPtr = weightsArr.dataPointer.assumingMemoryBound(to: Float.self)
+        for i in 0..<weightsCount { wPtr[i] = 1.0 }
+
+        let embIn = try MLDictionaryFeatureProvider(dictionary: [
+            "fbank_features": MLFeatureValue(multiArray: fbankFeatures),
+            "weights": MLFeatureValue(multiArray: weightsArr),
+        ])
+        let embOut = try emb.prediction(from: embIn)
+        guard let embArr = embOut.featureValue(for: "embedding")?.multiArrayValue else {
+            throw NSError(domain: "SpeakerModel", code: 4, userInfo: [NSLocalizedDescriptionKey: "Missing embedding output"])
+        }
+
+        let dim = embArr.count
+        var vec = [Float](repeating: 0, count: dim)
+        for i in 0..<dim { vec[i] = embArr[i].floatValue }
+
+        var normSq: Float = 0
+        vDSP_svesq(vec, 1, &normSq, vDSP_Length(dim))
+        let norm = sqrtf(normSq)
+        if norm > 0 {
+            var inv = 1.0 / norm
+            vDSP_vsmul(vec, 1, &inv, &vec, 1, vDSP_Length(dim))
+        }
+        return vec
+    }
+
+    static func cosine(_ a: [Float], _ b: [Float]) -> Float {
+        let n = min(a.count, b.count)
+        guard n > 0 else { return 0 }
+        var dot: Float = 0
+        var na: Float = 0
+        var nb: Float = 0
+        vDSP_dotpr(a, 1, b, 1, &dot, vDSP_Length(n))
+        vDSP_svesq(a, 1, &na, vDSP_Length(n))
+        vDSP_svesq(b, 1, &nb, vDSP_Length(n))
+        let denom = sqrtf(na) * sqrtf(nb)
+        return denom > 0 ? dot / denom : 0
+    }
+
+    static func floats(pcm16: Data) -> [Float] {
+        let count = pcm16.count / 2
+        guard count > 0 else { return [] }
+        var out = [Float](repeating: 0, count: count)
+        pcm16.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            for i in 0..<count {
+                let lo = UInt16(base.load(fromByteOffset: i * 2, as: UInt8.self))
+                let hi = UInt16(base.load(fromByteOffset: i * 2 + 1, as: UInt8.self))
+                let sample = Int16(bitPattern: lo | (hi << 8))
+                out[i] = Float(sample) / 32768.0
+            }
+        }
+        return out
+    }
+
+    static func floats(wavOrPCM data: Data) -> [Float] {
+        let pcm: Data
+        if data.count >= 44,
+           data.prefix(4) == Data("RIFF".utf8),
+           data.dropFirst(8).prefix(4) == Data("WAVE".utf8) {
+            pcm = data.dropFirst(44)
+        } else {
+            pcm = data
+        }
+        return floats(pcm16: pcm)
+    }
+
+    static func rmsDBFS(_ samples: [Float]) -> Float {
+        guard !samples.isEmpty else { return -120 }
+        var meanSq: Float = 0
+        vDSP_measqv(samples, 1, &meanSq, vDSP_Length(samples.count))
+        let rms = sqrtf(meanSq)
+        return rms > 1e-6 ? 20.0 * log10f(rms) : -120
+    }
+}
+
+// MARK: - Voiceprint & VoiceGate
+
+enum Voiceprint {
+    private struct Record: Codable {
+        let version: Int
+        let model: String
+        let created: String
+        let seconds: Double
+        let embedding: [Float]
+    }
+
+    static let path = Config.dir + "/voiceprint.json"
+    private static var url: URL { URL(fileURLWithPath: path) }
+    static var exists: Bool { FileManager.default.fileExists(atPath: path) }
+
+    static func load() -> [Float]? {
+        guard let data = try? Data(contentsOf: url),
+              let rec = try? JSONDecoder().decode(Record.self, from: data),
+              rec.version == 1, !rec.embedding.isEmpty else { return nil }
+        return rec.embedding
+    }
+
+    static func info() -> (created: Date?, seconds: Double)? {
+        guard let data = try? Data(contentsOf: url),
+              let rec = try? JSONDecoder().decode(Record.self, from: data),
+              rec.version == 1, !rec.embedding.isEmpty else { return nil }
+        return (ISO8601DateFormatter().date(from: rec.created), rec.seconds)
+    }
+
+    static func delete() {
+        try? FileManager.default.removeItem(atPath: path)
+    }
+
+    static func enroll(pcm16: Data) throws -> [Float] {
+        guard #available(macOS 14.0, *) else {
+            throw Gemini.Failure(description: "Requires macOS 14")
+        }
+        let samples = SpeakerModel.floats(pcm16: pcm16)
+        let winSize = 48_000   // 3 s at 16 kHz
+        let hopSize = 24_000   // 1.5 s hop
+        var embeddings: [[Float]] = []
+        var start = 0
+        while start + winSize <= samples.count {
+            let window = Array(samples[start..<(start + winSize)])
+            if SpeakerModel.rmsDBFS(window) >= -45.0 {
+                embeddings.append(try SpeakerModel.embed(window))
+            }
+            start += hopSize
+        }
+        guard embeddings.count >= 3 else {
+            throw Gemini.Failure(description: "Too little speech — read for at least 10 s")
+        }
+
+        let dim = embeddings[0].count
+        var avg = [Float](repeating: 0, count: dim)
+        for emb in embeddings where emb.count == dim {
+            vDSP_vadd(avg, 1, emb, 1, &avg, 1, vDSP_Length(dim))
+        }
+        var normSq: Float = 0
+        vDSP_svesq(avg, 1, &normSq, vDSP_Length(dim))
+        let norm = sqrtf(normSq)
+        guard norm > 0 else {
+            throw Gemini.Failure(description: "Too little speech — read for at least 10 s")
+        }
+        var inv = 1.0 / norm
+        vDSP_vsmul(avg, 1, &inv, &avg, 1, vDSP_Length(dim))
+
+        try FileManager.default.createDirectory(atPath: Config.dir, withIntermediateDirectories: true)
+        let rec = Record(
+            version: 1,
+            model: "speaker-7eab74f",
+            created: ISO8601DateFormatter().string(from: Date()),
+            seconds: Double(samples.count) / 16000.0,
+            embedding: avg
+        )
+        let data = try JSONEncoder().encode(rec)
+        try data.write(to: url, options: .atomic)
+        return avg
+    }
+}
+
+final class VoiceGate {
+    private static let sampleRate = 16_000
+    private static let blockSamples = 16_000        // 1.0 s
+    private static let blockBytes = blockSamples * 2
+    private static let contextSamples = 8_000       // 0.5 s previous context
+    private static let minClassifySamples = 4_800   // 0.3 s
+    private static let silenceDBFS: Float = -45.0
+    private static let hysteresisMargin: Float = 0.08
+
+    private let reference: [Float]
+    private let threshold: Float
+    private let emit: (Data) -> Void
+    private let debugEnabled: Bool
+
+    private let lock = NSLock()
+    private var incoming = Data()
+    private var finished = false
+
+    private let queue = DispatchQueue(label: "dscribe.voicegate", qos: .userInitiated)
+    private var buffer = Data()
+    private var prevTail: [Float] = []
+    private var lastKept = true
+    private var lastVoicedKept = false
+    private var gated = Data()
+    private var keptCount = 0
+    private var droppedCount = 0
+    private var processedSamples = 0
+    private var debugLines: [String] = []
+
+    var allDropped: Bool { queue.sync { keptCount == 0 && droppedCount > 0 } }
+
+    init?(reference: [Float], threshold: Float, emit: @escaping (Data) -> Void) {
+        guard #available(macOS 14.0, *), SpeakerModel.isDownloaded, !reference.isEmpty else { return nil }
+        do {
+            try SpeakerModel.load()
+        } catch {
+            NSLog("DScribe voicegate: model load failed: \(error)")
+            return nil
+        }
+        self.reference = reference
+        self.threshold = threshold
+        self.emit = emit
+        self.debugEnabled = FileManager.default.fileExists(atPath: Config.dir + "/voicegate.debug")
+    }
+
+    func push(_ chunk: Data) {
+        guard !chunk.isEmpty else { return }
+        lock.lock()
+        let active = !finished
+        if active { incoming.append(chunk) }
+        lock.unlock()
+        guard active else { return }
+        queue.async { [weak self] in
+            self?.drain(final: false)
+        }
+    }
+
+    func finish() -> Data {
+        lock.lock()
+        finished = true
+        lock.unlock()
+        return queue.sync {
+            drain(final: true)
+            NSLog("DScribe voicegate: kept=\(keptCount) dropped=\(droppedCount) threshold=\(String(format: "%.2f", threshold))")
+            flushDebugLog()
+            return gated
+        }
+    }
+
+    private func drain(final: Bool) {
+        lock.lock()
+        if !incoming.isEmpty {
+            buffer.append(incoming)
+            incoming.removeAll(keepingCapacity: true)
+        }
+        lock.unlock()
+
+        while buffer.count >= Self.blockBytes {
+            let block = Data(buffer.prefix(Self.blockBytes))
+            buffer.removeFirst(Self.blockBytes)
+            processBlock(block, isShortTail: false)
+        }
+
+        if final && !buffer.isEmpty {
+            let rem = Data(buffer)
+            buffer.removeAll(keepingCapacity: false)
+            let isShortTail = (rem.count / 2) < Self.minClassifySamples
+            processBlock(rem, isShortTail: isShortTail)
+        }
+    }
+
+    private func processBlock(_ blockData: Data, isShortTail: Bool) {
+        let samples = SpeakerModel.floats(pcm16: blockData)
+        let rms = SpeakerModel.rmsDBFS(samples)
+        var score: Float? = nil
+        let keep: Bool
+
+        if isShortTail {
+            keep = lastKept
+        } else if rms < Self.silenceDBFS {
+            keep = true
+            lastKept = true
+            lastVoicedKept = false
+        } else {
+            let ctx = prevTail + samples
+            if #available(macOS 14.0, *) {
+                do {
+                    let emb = try SpeakerModel.embed(ctx)
+                    let s = SpeakerModel.cosine(emb, reference)
+                    score = s
+                    let cutoff = lastVoicedKept ? (threshold - Self.hysteresisMargin) : threshold
+                    keep = s >= cutoff
+                    lastVoicedKept = keep
+                } catch {
+                    NSLog("DScribe voicegate: embed failed: \(error)")
+                    keep = true
+                    lastVoicedKept = false
+                }
+            } else {
+                keep = true
+                lastVoicedKept = false
+            }
+            lastKept = keep
+        }
+
+        if samples.count >= Self.contextSamples {
+            prevTail = Array(samples.suffix(Self.contextSamples))
+        } else {
+            prevTail = Array((prevTail + samples).suffix(Self.contextSamples))
+        }
+
+        if debugEnabled {
+            let t = Double(processedSamples) / Double(Self.sampleRate)
+            let scoreStr = score.map { String(format: "%.3f", $0) } ?? "-"
+            debugLines.append(String(format: "t=%.2fs rms=%.1f score=%@ keep=%@\n", t, rms, scoreStr, keep ? "true" : "false"))
+        }
+        processedSamples += samples.count
+
+        let outChunk = keep ? blockData : Data(count: blockData.count)
+        gated.append(outChunk)
+        emit(outChunk)
+        if keep { keptCount += 1 } else { droppedCount += 1 }
+    }
+
+    private func flushDebugLog() {
+        guard debugEnabled, !debugLines.isEmpty else { return }
+        let logPath = Config.dir + "/voicegate.log"
+        let payload = Data(debugLines.joined().utf8)
+        debugLines.removeAll()
+        if FileManager.default.fileExists(atPath: logPath),
+           let fh = FileHandle(forWritingAtPath: logPath) {
+            defer { try? fh.close() }
+            _ = try? fh.seekToEnd()
+            try? fh.write(contentsOf: payload)
+        } else {
+            try? payload.write(to: URL(fileURLWithPath: logPath), options: .atomic)
+        }
+    }
+}
+
 // MARK: - Focus context
 
 enum FocusContext {
@@ -1358,9 +1825,28 @@ final class AppState: ObservableObject {
     @Published var translateTo: String = UserDefaults.standard.string(forKey: "translateTo") ?? "" { didSet { UserDefaults.standard.set(translateTo, forKey: "translateTo") } }
     @Published var style: DictationStyle = DictationStyle(rawValue: UserDefaults.standard.string(forKey: "style") ?? "") ?? .clean { didSet { UserDefaults.standard.set(style.rawValue, forKey: "style") } }
     @Published var micGain: String = UserDefaults.standard.string(forKey: "micGain") ?? "auto" { didSet { UserDefaults.standard.set(micGain, forKey: "micGain") } }
+    @Published var onlyMyVoice: Bool = UserDefaults.standard.bool(forKey: "onlyMyVoice") {
+        didSet {
+            UserDefaults.standard.set(onlyMyVoice, forKey: "onlyMyVoice")
+            if onlyMyVoice { Self.warmUpSpeakerModel() }
+        }
+    }
+    @Published var voiceThreshold: Double = {
+        if let n = UserDefaults.standard.object(forKey: "voiceThreshold") as? NSNumber {
+            return min(0.70, max(0.25, n.doubleValue))
+        }
+        return 0.45
+    }() { didSet { UserDefaults.standard.set(voiceThreshold, forKey: "voiceThreshold") } }
     @Published var polishPresets: [PolishPreset] = PolishPreset.load() { didSet { PolishPreset.save(polishPresets) } }
     @Published var usage: UsageStore.UsageSnapshot = .empty
     init() { history = saveHistory ? HistoryStore.load() : [] }
+
+    static func warmUpSpeakerModel() {
+        guard #available(macOS 14.0, *), SpeakerModel.isDownloaded else { return }
+        DispatchQueue.global(qos: .utility).async {
+            try? SpeakerModel.load()
+        }
+    }
 
     func refresh() {
         keySource = Config.lookup()?.source
@@ -1478,6 +1964,8 @@ struct MainView: View {
                         Text("Auto boosts quiet speech so Gemini hears you clearly.").font(.system(size: 11)).foregroundColor(.secondary)
                     }.padding(6)
                 }
+
+                OnlyMyVoiceBox()
 
                 GroupBox(label: Text("Polish").font(.system(size: 12, weight: .semibold))) {
                     VStack(alignment: .leading, spacing: 10) {
@@ -1927,6 +2415,314 @@ final class Updater: ObservableObject {
         case .installing(let v): return "Installing \(v) — DScribe will restart"
         case .failed(let e): return "Update failed: \(e)"
         }
+    }
+}
+
+final class VoiceEnrollmentController: ObservableObject {
+    static let duration: Double = 20.0
+    static let minEarlyStop: Double = 10.0
+
+    @Published var isDownloading = false
+    @Published var downloadProgress: Double = 0
+    @Published var isRecording = false
+    @Published var isProcessing = false
+    @Published var elapsed: Double = 0
+    @Published var level: Float = 0
+    @Published var statusMessage: String? = nil
+    @Published var errorMessage: String? = nil
+    @Published var modelDownloaded: Bool = SpeakerModel.isDownloaded
+    @Published var modelSizeBytes: Int64 = SpeakerModel.diskSizeBytes
+    @Published var voiceInfo: (created: Date?, seconds: Double)? = Voiceprint.info()
+
+    private var recorder: Recorder?
+    private var timer: Timer?
+    private var startedAt: Date?
+
+    var hasVoiceprint: Bool { voiceInfo != nil }
+    var isBusy: Bool { isDownloading || isRecording || isProcessing }
+
+    var modelStatusText: String {
+        if isDownloading {
+            return "Voice model: downloading \(Int((downloadProgress * 100).rounded()))%"
+        }
+        if modelDownloaded {
+            let mb = max(1, Int((Double(modelSizeBytes) / 1_048_576.0).rounded()))
+            return "Voice model: ready (\(mb) MB)"
+        }
+        return "Voice model: not downloaded"
+    }
+
+    var voiceStatusText: String {
+        guard let info = voiceInfo else { return "Your voice: not enrolled" }
+        let dateStr = info.created.map { $0.formatted(date: .abbreviated, time: .omitted) } ?? "saved"
+        return "Your voice: enrolled \(dateStr), \(Int(info.seconds.rounded())) s"
+    }
+
+    func refresh() {
+        modelDownloaded = SpeakerModel.isDownloaded
+        modelSizeBytes = SpeakerModel.diskSizeBytes
+        voiceInfo = Voiceprint.info()
+    }
+
+    private var dictationInProgress: Bool {
+        guard let ctrl = NSApp.delegate as? AppDelegate else { return false }
+        return ctrl.recorder.recording || ctrl.busy
+    }
+
+    func startEnrollment() {
+        guard #available(macOS 14.0, *) else {
+            errorMessage = "Requires macOS 14 or later"
+            return
+        }
+        guard !isBusy else { return }
+        if dictationInProgress {
+            errorMessage = "Finish your current dictation before enrolling."
+            return
+        }
+        errorMessage = nil
+        statusMessage = nil
+
+        if !SpeakerModel.isDownloaded {
+            isDownloading = true
+            downloadProgress = 0
+            Task {
+                do {
+                    try await SpeakerModel.download { [weak self] p in
+                        DispatchQueue.main.async { self?.downloadProgress = p }
+                    }
+                    await MainActor.run {
+                        self.isDownloading = false
+                        self.modelDownloaded = SpeakerModel.isDownloaded
+                        self.modelSizeBytes = SpeakerModel.diskSizeBytes
+                        self.beginRecording()
+                    }
+                } catch {
+                    await MainActor.run {
+                        self.isDownloading = false
+                        self.errorMessage = "Model download failed: \(error.localizedDescription)"
+                    }
+                }
+            }
+        } else {
+            beginRecording()
+        }
+    }
+
+    private func beginRecording() {
+        if dictationInProgress {
+            errorMessage = "Finish your current dictation before enrolling."
+            return
+        }
+        let rec = Recorder()
+        rec.onLevel = { [weak self] l in
+            DispatchQueue.main.async { self?.level = l }
+        }
+        do {
+            try rec.start()
+        } catch {
+            errorMessage = "Mic error: \(error.localizedDescription)"
+            return
+        }
+        recorder = rec
+        startedAt = Date()
+        elapsed = 0
+        level = 0
+        isRecording = true
+        timer?.invalidate()
+        timer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in
+            guard let self, self.isRecording, let start = self.startedAt else { return }
+            let dt = Date().timeIntervalSince(start)
+            self.elapsed = min(Self.duration, dt)
+            if dt >= Self.duration {
+                self.finishRecording()
+            }
+        }
+    }
+
+    func finishRecording() {
+        timer?.invalidate()
+        timer = nil
+        guard let rec = recorder else { return }
+        recorder = nil
+        isRecording = false
+        level = 0
+
+        let (wav, _) = rec.stop()
+        let pcm16 = wav.count > 44 ? Data(wav.dropFirst(44)) : Data()
+        let wasFirstEnrollment = !Voiceprint.exists
+        isProcessing = true
+        errorMessage = nil
+
+        DispatchQueue.global(qos: .userInitiated).async {
+            do {
+                _ = try Voiceprint.enroll(pcm16: pcm16)
+                DispatchQueue.main.async {
+                    self.isProcessing = false
+                    self.voiceInfo = Voiceprint.info()
+                    self.modelDownloaded = SpeakerModel.isDownloaded
+                    self.modelSizeBytes = SpeakerModel.diskSizeBytes
+                    if wasFirstEnrollment {
+                        AppState.shared.onlyMyVoice = true
+                    } else {
+                        AppState.warmUpSpeakerModel()
+                    }
+                    self.statusMessage = "Voice enrolled ✓"
+                }
+            } catch {
+                DispatchQueue.main.async {
+                    self.isProcessing = false
+                    self.errorMessage = (error as? Gemini.Failure)?.description ?? error.localizedDescription
+                }
+            }
+        }
+    }
+
+    func cancelRecording() {
+        timer?.invalidate()
+        timer = nil
+        if let rec = recorder {
+            _ = rec.stop()
+            recorder = nil
+        }
+        isRecording = false
+        elapsed = 0
+        level = 0
+    }
+
+    func removeVoiceprint() {
+        Voiceprint.delete()
+        voiceInfo = nil
+        statusMessage = nil
+        errorMessage = nil
+        AppState.shared.onlyMyVoice = false
+    }
+}
+
+struct OnlyMyVoiceBox: View {
+    @ObservedObject var st = AppState.shared
+    @StateObject private var enroll = VoiceEnrollmentController()
+
+    private var supportsVoiceGate: Bool {
+        if #available(macOS 14.0, *) { return true }
+        return false
+    }
+
+    private let sampleParagraph = "Every morning I check my calendar, review a few notes, and answer messages before starting my main work. When I dictate emails or documents, I like to speak at a steady, comfortable pace without rushing. Clear audio helps the software capture punctuation, names, and technical terms accurately, even when there is light background noise in the room or someone else is talking nearby. That way I can stay focused and keep moving."
+
+    var body: some View {
+        GroupBox(label: Text("Only my voice").font(.system(size: 12, weight: .semibold))) {
+            VStack(alignment: .leading, spacing: 8) {
+                Text("Ignore other people talking near you. DScribe learns your voice once and silences anyone else before audio is sent. Runs on your Mac.")
+                    .font(.system(size: 11)).foregroundColor(.secondary)
+
+                if !supportsVoiceGate {
+                    Text("Requires macOS 14 or later")
+                        .font(.system(size: 11, weight: .semibold)).foregroundColor(.orange)
+                }
+
+                Group {
+                    Toggle("Only my voice", isOn: $st.onlyMyVoice)
+                        .font(.system(size: 12))
+                        .disabled(!enroll.hasVoiceprint || enroll.isBusy)
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(enroll.modelStatusText)
+                        Text(enroll.voiceStatusText)
+                    }
+                    .font(.system(size: 11)).foregroundColor(.secondary)
+
+                    if enroll.isRecording {
+                        let remaining = max(0, Int(ceil(VoiceEnrollmentController.duration - enroll.elapsed)))
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack {
+                                Text("Speak naturally, the way you dictate.")
+                                    .font(.system(size: 11, weight: .semibold))
+                                Spacer()
+                                Text("\(remaining) s left")
+                                    .font(.system(size: 11, weight: .semibold)).monospacedDigit()
+                            }
+
+                            Text(sampleParagraph)
+                                .font(.system(size: 12))
+                                .padding(8)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .background(Color.white.opacity(0.06))
+                                .clipShape(RoundedRectangle(cornerRadius: 6))
+
+                            GeometryReader { geo in
+                                ZStack(alignment: .leading) {
+                                    Capsule().fill(Color.white.opacity(0.12))
+                                    Capsule().fill(Color.white)
+                                        .frame(width: max(4, geo.size.width * CGFloat(min(1, max(0, enroll.level)))))
+                                }
+                            }.frame(height: 5)
+
+                            HStack {
+                                Button("Stop early") { enroll.finishRecording() }
+                                    .disabled(enroll.elapsed < VoiceEnrollmentController.minEarlyStop)
+                                Button("Cancel") { enroll.cancelRecording() }
+                                Spacer()
+                            }
+                        }
+                        .padding(8)
+                        .background(Color.white.opacity(0.04))
+                        .clipShape(RoundedRectangle(cornerRadius: 8))
+                    } else {
+                        HStack(spacing: 8) {
+                            Button(enroll.hasVoiceprint ? "Re-enroll" : "Enroll my voice") {
+                                enroll.startEnrollment()
+                            }
+                            .disabled(enroll.isBusy)
+
+                            if enroll.hasVoiceprint {
+                                Button("Remove voiceprint") {
+                                    enroll.removeVoiceprint()
+                                }
+                                .disabled(enroll.isBusy)
+                            }
+
+                            if enroll.isDownloading {
+                                Text("Downloading model… \(Int((enroll.downloadProgress * 100).rounded()))%")
+                                    .font(.system(size: 11)).foregroundColor(.secondary).monospacedDigit()
+                            } else if enroll.isProcessing {
+                                Text("Creating voiceprint…")
+                                    .font(.system(size: 11)).foregroundColor(.secondary)
+                            }
+                        }
+                    }
+
+                    if let msg = enroll.statusMessage {
+                        Text(msg).font(.system(size: 11)).foregroundColor(.white)
+                    }
+                    if let err = enroll.errorMessage {
+                        Text(err).font(.system(size: 11)).foregroundColor(.red)
+                    }
+
+                    Divider().padding(.vertical, 2)
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack {
+                            Text("Strictness").font(.system(size: 12))
+                            Spacer()
+                            Text(String(format: "%.2f", st.voiceThreshold))
+                                .font(.system(size: 11)).foregroundColor(.secondary).monospacedDigit()
+                        }
+                        HStack(spacing: 8) {
+                            Text("Lenient").font(.system(size: 10)).foregroundColor(.secondary)
+                            Slider(value: $st.voiceThreshold, in: 0.25...0.70, step: 0.01)
+                            Text("Strict").font(.system(size: 10)).foregroundColor(.secondary)
+                        }
+                        Text("Raise it if other voices get through; lower it if your own words get cut.")
+                            .font(.system(size: 11)).foregroundColor(.secondary)
+                    }
+                }
+                .disabled(!supportsVoiceGate)
+
+                Text("Speaker model: pyannote community-1 / WeSpeaker (CC-BY-4.0), Core ML conversion by Fluid Inference.")
+                    .font(.system(size: 10)).foregroundColor(.secondary)
+            }.padding(6).frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .onAppear { enroll.refresh() }
     }
 }
 
@@ -2454,6 +3250,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     var focus: FocusContext.Snapshot? = nil
     var startedAt = Date()
     var live: LiveSession?
+    var voiceGate: VoiceGate?
     var window: NSWindow?
 
     func applicationDidFinishLaunching(_ n: Notification) {
@@ -2483,6 +3280,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         AppState.shared.$hotkey.sink { [weak self] hk in self?.hotkeyMenuItem.title = "Hold \(hk.short) to dictate" }.store(in: &cancellables)
 
         recorder.onLevel = { [weak self] l in self?.hud.level(l) }
+        if #available(macOS 14.0, *), Config.onlyMyVoice, SpeakerModel.isDownloaded {
+            DispatchQueue.global(qos: .utility).async {
+                try? SpeakerModel.load()
+            }
+        }
         requestPermissions()
         NSEvent.addGlobalMonitorForEvents(matching: .flagsChanged) { [weak self] e in self?.flags(e) }
         NSEvent.addLocalMonitorForEvents(matching: .flagsChanged) { [weak self] e in self?.flags(e); return e }
@@ -2801,14 +3603,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         frontApp = NSWorkspace.shared.frontmostApplication?.localizedName
         do { try recorder.start() } catch { hud.message("Mic error", kind: .error); hud.hide(after: 2); return false }
         let ls = LiveSession(translateTo: Config.translateTo); live = ls; ls.start()
-        recorder.onChunk = { ls.send($0) }
+        if Config.onlyMyVoice, let ref = Voiceprint.load(),
+           let gate = VoiceGate(reference: ref, threshold: Config.voiceThreshold, emit: { ls.send($0) }) {
+            voiceGate = gate
+            recorder.onChunk = { gate.push($0) }
+        } else {
+            voiceGate = nil
+            recorder.onChunk = { ls.send($0) }
+        }
         focus = FocusContext.capture()   // after the mic starts so AX lookups don't delay it
         startedAt = Date()
         setIcon("mic.fill")
         let editing = !(focus?.selected.isEmpty ?? true)
         let translateLabel = (!editing ? Config.translateLanguageName() : nil).map { "Translating → \($0)" }
-        hud.listening(label: translateLabel)
-        AppState.shared.phase = translateLabel ?? "Listening…"
+        let listenLabel = translateLabel ?? (voiceGate != nil ? "Only you" : nil)
+        hud.listening(label: listenLabel)
+        AppState.shared.phase = listenLabel ?? "Listening…"
         return true
     }
 
@@ -2816,16 +3626,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard recorder.recording else { return }
         let (wav, secs) = recorder.stop()
         setIcon("mic")
-        if secs < 0.4 { live?.cancel(); live = nil; recorder.onChunk = nil; focus = nil; hud.hide(); AppState.shared.phase = "Ready"; return }   // accidental tap
+        if secs < 0.4 { live?.cancel(); live = nil; voiceGate = nil; recorder.onChunk = nil; focus = nil; hud.hide(); AppState.shared.phase = "Ready"; return }   // accidental tap
         busy = true
         hud.processing()
         AppState.shared.phase = "Transcribing…"
         let app = frontApp
         let ctx = focus; focus = nil
         let ls = live; live = nil; recorder.onChunk = nil
+        let gate = voiceGate; voiceGate = nil
         Task {
             defer { self.busy = false; DispatchQueue.main.async { AppState.shared.phase = "Ready" } }
             do {
+                let gatedPCM = gate?.finish()
+                if let gate, gate.allDropped {
+                    ls?.cancel()
+                    await MainActor.run {
+                        self.hud.message("No speech heard", kind: .info)
+                        self.hud.hide(after: 1.2)
+                    }
+                    return
+                }
+                let effectiveWav = gatedPCM.map { Recorder.wav(pcm16: $0) } ?? wav
                 let targetLang = (ctx?.selected.isEmpty ?? true) ? Config.translateTo : ""
                 let translating = !targetLang.isEmpty
                 var text = "", model = "", edited = false
@@ -2833,11 +3654,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     (text, model, edited) = await Gemini.cleanup(raw: raw, appName: app, context: ctx, translateTo: translating ? targetLang : nil, alreadyTranslated: translating)
                     model = (translating ? "live-translate+" : "live+") + model
                 } else if translating {   // live translate failed: batch transcribe, then ask cleanup model to translate
-                    let (raw, txModel, _) = try await Gemini.transcribe(wav: wav, appName: app, context: nil)
+                    let (raw, txModel, _) = try await Gemini.transcribe(wav: effectiveWav, appName: app, context: nil)
                     (text, model, edited) = await Gemini.cleanup(raw: raw, appName: app, context: ctx, translateTo: targetLang, alreadyTranslated: false)
                     model = txModel + "+" + model
                 } else {   // live connection failed: fall back to batch audio upload
-                    (text, model, edited) = try await Gemini.transcribe(wav: wav, appName: app, context: ctx)
+                    (text, model, edited) = try await Gemini.transcribe(wav: effectiveWav, appName: app, context: ctx)
                 }
                 let (fText, fModel, fEdited) = (text, model, edited)
                 await MainActor.run {
@@ -2961,6 +3782,51 @@ if args.count >= 3, args[1] == "--live" {
         let out = edited ? clean : Gemini.spaced(clean, before: ctx?.before)
         print(String(format: "release->raw %.2fs, cleanup %.2fs (%@)", t1.timeIntervalSince(t0), Date().timeIntervalSince(t1), m) + " edited=\(edited)")
         print("RAW:   \(raw)\nCLEAN: [\(out)]")
+        sem.signal()
+    }
+    sem.wait(); exit(0)
+}
+
+if args.count >= 4, args[1] == "--voice-score" {
+    // DScribe --voice-score enroll.wav test.wav [blockSeconds=1.0]
+    guard #available(macOS 14.0, *) else {
+        print("Requires macOS 14")
+        exit(1)
+    }
+    let enrollURL = URL(fileURLWithPath: args[2])
+    let testURL = URL(fileURLWithPath: args[3])
+    let blockSeconds = args.count > 4 ? (Double(args[4]) ?? 1.0) : 1.0
+    let blockSamples = max(1, Int((blockSeconds * 16000.0).rounded()))
+    let sem = DispatchSemaphore(value: 0)
+    Task {
+        do {
+            if !SpeakerModel.isDownloaded {
+                print("Downloading speaker model...")
+                try await SpeakerModel.download { p in
+                    print(String(format: "Download progress: %.0f%%", p * 100))
+                }
+            }
+            let enrollData = try Data(contentsOf: enrollURL)
+            let testData = try Data(contentsOf: testURL)
+            let enrollSamples = SpeakerModel.floats(wavOrPCM: enrollData)
+            let testSamples = SpeakerModel.floats(wavOrPCM: testData)
+            let ref = try SpeakerModel.embed(enrollSamples)
+            var start = 0
+            while start < testSamples.count {
+                let end = min(start + blockSamples, testSamples.count)
+                let block = Array(testSamples[start..<end])
+                let emb = try SpeakerModel.embed(block)
+                let score = SpeakerModel.cosine(ref, emb)
+                let rms = SpeakerModel.rmsDBFS(block)
+                let t0 = Double(start) / 16000.0
+                let t1 = Double(end) / 16000.0
+                print(String(format: "t=%.1f-%.1fs rms=%.1fdBFS score=%.3f", t0, t1, rms, score))
+                start = end
+            }
+        } catch {
+            print("ERROR: \(error)")
+            exit(1)
+        }
         sem.signal()
     }
     sem.wait(); exit(0)

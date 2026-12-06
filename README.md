@@ -18,6 +18,7 @@ An open-source alternative to Wispr Flow. Free on the Gemini API free tier; the 
 - **Polish (`⌥1` / `⌥2` / `⌥3`, `⌃⌥P`).** Select text in any app and press `⌃⌥P` for a neutral polish (clarity, grammar, spelling, and punctuation while preserving meaning, tone, language, formatting, and code), or `⌥1` / `⌥2` / `⌥3` to rewrite it in a preset tone (defaults: **Professional**, **Friendly**, **Casual**). Rename presets, edit tone instructions, pick quick tones, or *Reset to defaults* in the app window's *Polish* panel, or trigger any option from the *Polish* submenu in the menu bar. `⌥1`/`⌥2`/`⌥3` are intercepted so `¡ ™ £` are not typed (needs Accessibility); selection is read via Accessibility with a `⌘C` fallback in Electron/web apps, restoring your previous clipboard afterward.
 - **Flow Bar.** A floating dark pill at the bottom center of the active screen shows a 9-bar live audio waveform while listening (expanding with a label for hands-free or translation), shimmers while processing, and displays status (*Done*, *Edited*, *Polished*) before fading out.
 - **Mic level.** **Auto** (default) boosts quiet speech toward a steady level (up to +20 dB, without boosting background silence, and with a soft limiter to prevent clipping) before audio goes to Gemini; **Off** uses the raw mic, or choose a fixed **+6 dB** / **+12 dB** boost in the app window's *Hotkey* panel. The Flow Bar meter is dB-scaled.
+- **Only my voice.** Enroll your voice once (~20 s) in the app window's *Only my voice* panel (macOS 14+). While dictating, ~1 s audio blocks are matched against your voiceprint and blocks dominated by another voice are replaced with silence (not deleted) before reaching Gemini. The speaker model (~15 MB; see [NOTICE.md](NOTICE.md)) downloads on first use to `~/.dscribe/models/`, and your voiceprint is saved to `~/.dscribe/voiceprint.json`. Adjust the *Strictness* slider (default `0.45`), override with `DSCRIBE_ONLY_MY_VOICE=1` / `DSCRIBE_VOICE_THRESHOLD`, or enable a per-block score log with `touch ~/.dscribe/voicegate.debug` (writes to `~/.dscribe/voicegate.log`). *Limitation:* people talking at the exact same time as you are not separated yet (only blocks dominated by another voice are silenced); a close mic helps most.
 - **Cursor-aware.** Reads the text around your cursor, so new dictation matches what's already there: capitalization, names, language and tone. A space is added automatically when you continue a word.
 - **Edit mode.** Select text, hold the hotkey (Right Option by default) and say what to do with it: *"make this more formal"* or *"translate to Hindi"*. The selection is replaced with the edited text and the Flow Bar shows *Edited*. Plain dictation still replaces the selection with your words.
 - Personal dictionary for names and jargon: `~/.dscribe/dictionary.txt`. Phonetic matching also rewrites sound-alikes to the dictionary spelling (f/ph, c/k, Mac/Mc, split or merged words, e.g. "Git Hub" → "GitHub").
@@ -62,7 +63,7 @@ Cleanup and Polish race the first model (`gemini-4-hydrogen`) against the last (
 
 ## Privacy
 
-Audio goes straight from your Mac to the Google Gemini API using your own key. The text around your cursor (up to ~600 characters before, ~300 after, and any selection) is also sent to the Gemini API with each dictation that goes through cleanup; DScribe never reads it from password fields. DScribe has no server and no telemetry. Your key never leaves your machine except in requests to Google. Free-tier Gemini usage may be used by Google to improve its products — use a paid key if that matters to you. Snippet expansions stay on your Mac (only trigger phrases are sent), and history is stored only locally in `~/.dscribe/history.jsonl` (turn off *Save history* to stop, *Clear…* to delete).
+Audio goes straight from your Mac to the Google Gemini API using your own key. If *Only my voice* is enabled, your voiceprint and speaker model stay on your Mac and voice matching runs locally; only the gated audio goes to Gemini. The text around your cursor (up to ~600 characters before, ~300 after, and any selection) is also sent to the Gemini API with each dictation that goes through cleanup; DScribe never reads it from password fields. DScribe has no server and no telemetry. Your key never leaves your machine except in requests to Google. Free-tier Gemini usage may be used by Google to improve its products — use a paid key if that matters to you. Snippet expansions stay on your Mac (only trigger phrases are sent), and history is stored only locally in `~/.dscribe/history.jsonl` (turn off *Save history* to stop, *Clear…* to delete).
 
 ## Build from source
 
@@ -77,6 +78,7 @@ Requires Xcode command-line tools (Swift 5.9+). Headless pipeline test (no mic n
 ```sh
 DScribe.app/Contents/MacOS/DScribe --live sample.wav [AppName]   # 16 kHz mono PCM16 WAV
 DSCRIBE_CONTEXT_SELECTED="hey can u send it" DScribe.app/Contents/MacOS/DScribe --live sample.wav Slack   # fake a selection (edit mode)
+DScribe.app/Contents/MacOS/DScribe --voice-score enroll.wav test.wav [blockSeconds=1.0]   # score speaker similarity per block
 ```
 
 Releases are built by GitHub Actions: push a tag like `v1.0.0` and `DScribe.dmg` is attached to the release. Installed copies pick it up automatically. Tags with a suffix like `v1.6.0-beta` are published as pre-releases for manual testing: auto-update ignores them, and a beta install updates to the final `v1.6.0` when it ships.
@@ -96,4 +98,4 @@ Updater test (no UI): `DScribe.app/Contents/MacOS/DScribe --check-update [--inst
 
 ## License
 
-MIT
+MIT. See [NOTICE.md](NOTICE.md) for third-party model attributions.
