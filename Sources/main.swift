@@ -1652,7 +1652,7 @@ enum UsageStore {
     private static let queue = DispatchQueue(label: "dscribe.usage")
     private static let retentionDays: TimeInterval = 400 * 86400
 
-    struct ModelSummary: Identifiable {
+    struct ModelSummary: Identifiable, Equatable {
         let model: String
         let requests: Int
         let inputTokens: Int
@@ -1661,7 +1661,7 @@ enum UsageStore {
         var id: String { model }
     }
 
-    struct PeriodSummary {
+    struct PeriodSummary: Equatable {
         let requests: Int
         let inputTokens: Int
         let outputTokens: Int
@@ -1672,7 +1672,7 @@ enum UsageStore {
         static let empty = PeriodSummary(requests: 0, inputTokens: 0, outputTokens: 0, audioSeconds: 0, cost: 0, hasUnknownCost: false, byModel: [])
     }
 
-    struct UsageSnapshot {
+    struct UsageSnapshot: Equatable {
         let today: PeriodSummary
         let month: PeriodSummary
         let all: PeriodSummary
@@ -1848,11 +1848,16 @@ final class AppState: ObservableObject {
         }
     }
 
+    /// Re-reads setup state and usage. Assigns only values that changed: every @Published write fires
+    /// objectWillChange and re-renders the whole main window, even when the value is the same.
     func refresh() {
-        keySource = Config.lookup()?.source
-        mic = AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
-        ax = AXIsProcessTrusted()
-        UsageStore.loadSnapshot { snap in DispatchQueue.main.async { self.usage = snap } }
+        let k = Config.lookup()?.source
+        if k != keySource { keySource = k }
+        let m = AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
+        if m != mic { mic = m }
+        let a = AXIsProcessTrusted()
+        if a != ax { ax = a }
+        UsageStore.loadSnapshot { snap in DispatchQueue.main.async { if snap != self.usage { self.usage = snap } } }
     }
     func add(text: String, model: String, app: String? = nil) {
         let e = Entry(date: Date(), text: text, model: model, app: app)
@@ -1952,7 +1957,7 @@ struct MainView: View {
                         Divider().padding(.vertical, 2)
                         Picker("Style", selection: $st.style) {
                             ForEach(DictationStyle.allCases, id: \.self) { Text($0.label).tag($0) }
-                        }.pickerStyle(.segmented)
+                        }.pickerStyle(.segmented).fixedSize()
                         Text(Config.verbatimOverride ? "Overridden to Verbatim by ~/.dscribe/verbatim or DSCRIBE_VERBATIM=1." : st.style.description).font(.system(size: 11)).foregroundColor(.secondary)
                         Divider().padding(.vertical, 2)
                         Picker("Mic level", selection: $st.micGain) {
@@ -1960,7 +1965,7 @@ struct MainView: View {
                             Text("Off").tag("off")
                             Text("+6 dB").tag("+6 dB")
                             Text("+12 dB").tag("+12 dB")
-                        }.pickerStyle(.segmented)
+                        }.pickerStyle(.segmented).fixedSize()
                         Text("Auto boosts quiet speech so Gemini hears you clearly.").font(.system(size: 11)).foregroundColor(.secondary)
                     }.padding(6)
                 }
@@ -2051,9 +2056,9 @@ struct MainView: View {
                             usageColumn("All time", st.usage.all)
                         }
                         Divider()
-                        Picker("", selection: $usagePeriod) {
+                        Picker("Period", selection: $usagePeriod) {
                             ForEach(UsagePeriod.allCases) { Text($0.rawValue).tag($0) }
-                        }.pickerStyle(.segmented)
+                        }.pickerStyle(.segmented).labelsHidden().fixedSize()
                         let breakdown = st.usage.summary(for: usagePeriod).byModel
                         if breakdown.isEmpty {
                             Text("No usage recorded yet.").font(.system(size: 11)).foregroundColor(.secondary)
@@ -3252,6 +3257,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     var live: LiveSession?
     var voiceGate: VoiceGate?
     var window: NSWindow?
+    var windowCloseObserver: NSObjectProtocol?
 
     func applicationDidFinishLaunching(_ n: Notification) {
         Config.ensureDir()
@@ -3316,6 +3322,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             w.backgroundColor = NSColor(white: 0.05, alpha: 1)
             w.contentView = NSHostingView(rootView: MainView())
             w.center(); window = w
+            // Drop the SwiftUI view when the window closes: a closed window kept its view graph alive,
+            // so its 1.5 s refresh timer and layout kept running in the background (high idle CPU).
+            windowCloseObserver = NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: w, queue: .main) { [weak self] _ in
+                DispatchQueue.main.async {
+                    guard let self, let closed = self.window, !closed.isVisible else { return }
+                    if let o = self.windowCloseObserver { NotificationCenter.default.removeObserver(o) }
+                    self.windowCloseObserver = nil
+                    closed.contentView = nil
+                    self.window = nil
+                }
+            }
         }
         AppState.shared.refresh()
         window?.makeKeyAndOrderFront(nil)
