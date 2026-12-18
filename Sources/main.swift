@@ -71,16 +71,17 @@ struct Config {
             let l = f.split(whereSeparator: { $0 == "\n" || $0 == "," }).map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty && !$0.hasPrefix("#") }
             if !l.isEmpty { return l }
         }
-        // Fallback chain: strongest/newest first, fastest last (overridable via DSCRIBE_MODELS or ~/.dscribe/models).
-        return ["gemini-4-hydrogen", "gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.5-flash-lite"]
+        // Fallback chain: fastest first, hedged by gemini-3.5-flash-lite (overridable via DSCRIBE_MODELS or ~/.dscribe/models).
+        return ["gemini-3.1-flash-lite", "gemini-3.8-flash", "gemini-4-hydrogen", "gemini-3.5-flash-lite"]
     }
-    /// Delay before starting the last model as a hedged race in parallel (0 disables racing). DSCRIBE_HEDGE_MS overrides; default 2.5s.
+    /// Delay before starting the last model as a hedged race in parallel (0 disables racing). DSCRIBE_HEDGE_MS overrides; default 1.2s.
     static var hedgeDelay: TimeInterval {
         if let s = ProcessInfo.processInfo.environment["DSCRIBE_HEDGE_MS"], let ms = Double(s) { return max(0, ms / 1000) }
-        return 2.5
+        return 1.2
     }
-    /// gemini-4-* and gemini-3.8-* reject "minimal" thinkingLevel (HTTP 400); smaller flash models accept it for ~1-3s latency.
+    /// gemini-3.1-* and gemini-2.5-* use thinkingBudget 0 (fastest); gemini-4-* and gemini-3.8-* reject "minimal" thinkingLevel (HTTP 400), so they use "low"; smaller flash models accept "minimal".
     static func thinking(for model: String) -> [String: Any] {
+        if model.hasPrefix("gemini-3.1-") || model.hasPrefix("gemini-2.5-") { return ["thinkingBudget": 0] }
         let level = (model.hasPrefix("gemini-4-") || model.hasPrefix("gemini-3.8-")) ? "low" : "minimal"
         return ["thinkingLevel": level]
     }
@@ -397,7 +398,7 @@ enum Gemini {
             "contents": [["parts": [["text": raw]]]],
             "generationConfig": ["temperature": 0]
         ]
-        if case .success(let res) = await generate(key: key, body: body, primaryTimeout: 8, middleTimeout: 3, lastTimeout: 6, kind: translating ? "translate" : "dictation") {
+        if case .success(let res) = await generate(key: key, body: body, primaryTimeout: 4, middleTimeout: 3, lastTimeout: 6, kind: translating ? "translate" : "dictation") {
             let p = parse(res.text)
             return (expandSnippets(p.text), res.model, p.edited)
         }
@@ -493,7 +494,7 @@ enum Gemini {
                 let code = (r as? HTTPURLResponse)?.statusCode ?? 0
                 if code != 200 {
                     let msg = String(data: resp, encoding: .utf8) ?? ""
-                    if includeThinking && code == 400 && (msg.localizedCaseInsensitiveContains("thinking level") || msg.localizedCaseInsensitiveContains("thinkinglevel")) {
+                    if includeThinking && code == 400 && (msg.localizedCaseInsensitiveContains("thinking level") || msg.localizedCaseInsensitiveContains("thinkinglevel") || msg.localizedCaseInsensitiveContains("thinking budget") || msg.localizedCaseInsensitiveContains("thinkingbudget")) {
                         continue
                     }
                     lastErr = "\(model): HTTP \(code) \(msg.prefix(160))"
@@ -614,6 +615,8 @@ final class LiveSession {
     private var task: URLSessionWebSocketTask?
     private let lock = NSLock()
     private var ready = false, ended = false, finished = false, failed = false, didFallback = false
+    private var endedAt: Date?
+    private var speaking = false, awaitingTranscript = false, sawVoiceActivity = false
     private var activeModel = LiveSession.model
     private var apiKey: String?
     private var pending: [Data] = []
@@ -649,6 +652,7 @@ final class LiveSession {
             failed = true; return
         }
         activeModel = model
+        speaking = false; awaitingTranscript = false; sawVoiceActivity = false
         c.queryItems = [URLQueryItem(name: "key", value: key)]
         let t = URLSession.shared.webSocketTask(with: c.url!)
         task = t; t.resume()
@@ -708,6 +712,12 @@ final class LiveSession {
         sendJSON(["realtimeInput": ["audio": ["data": d.base64EncodedString(), "mimeType": "audio/pcm;rate=16000"]]])
     }
 
+    // gemini-4-live VAD clips ~200-400 ms at the edges without silence padding.
+    private func endStreamLocked() {
+        sendAudio(Data(count: 12800))
+        sendJSON(["realtimeInput": ["audioStreamEnd": true]])
+    }
+
     func send(_ chunk: Data) {
         lock.lock(); defer { lock.unlock() }
         if !didFallback && finals.isEmpty && interim.isEmpty { audioBuffer.append(chunk) }
@@ -752,15 +762,24 @@ final class LiveSession {
         }
         if j["setupComplete"] != nil {
             ready = true
+            if translateTo.isEmpty { sendAudio(Data(count: 9600)) }
             for p in pending { sendAudio(p) }
             pending.removeAll()
-            if ended && translateTo.isEmpty { sendJSON(["realtimeInput": ["audioStreamEnd": true]]) }
+            if ended && translateTo.isEmpty { endStreamLocked() }
+        }
+        if let va = j["voiceActivity"] as? [String: Any] {
+            sawVoiceActivity = true
+            switch va["type"] as? String {
+            case "ACTIVITY_START": speaking = true
+            case "ACTIVITY_END": speaking = false; awaitingTranscript = true
+            default: break
+            }
         }
         if let sc = j["serverContent"] as? [String: Any] {
             if let t = (sc["inputTranscription"] as? [String: Any])?["text"] as? String {
                 finals.append(t); interim = ""; audioBuffer.removeAll()
-                if !t.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { lastInputAt = Date() }
-                if ended && translateTo.isEmpty { finished = true }
+                if !t.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { lastInputAt = Date(); awaitingTranscript = false }
+                if ended && translateTo.isEmpty && !speaking && !awaitingTranscript { finished = true }
             }
             if let t = (sc["interimInputTranscription"] as? [String: Any])?["text"] as? String { interim = t }
             if let t = (sc["outputTranscription"] as? [String: Any])?["text"] as? String {
@@ -775,19 +794,28 @@ final class LiveSession {
                     }
                 }
             }
-            if (sc["generationComplete"] != nil || sc["turnComplete"] != nil), ended { finished = true }
+            if (sc["generationComplete"] != nil || sc["turnComplete"] != nil), ended, !(translateTo.isEmpty && sawVoiceActivity) || (!speaking && !awaitingTranscript) { finished = true }
         }
+    }
+
+    private static func spaceJoined(_ pieces: [String]) -> String {
+        var result = ""
+        for piece in pieces where !piece.isEmpty {
+            if let last = result.last, let first = piece.first, !last.isWhitespace, !first.isWhitespace { result.append(" ") }
+            result += piece
+        }
+        return result.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     /// Ends the audio stream and returns the full raw transcript (nil if the live connection failed).
     func finish(preferOriginal: Bool = false) async -> String? {
         let flushTranslate = !translateTo.isEmpty && !preferOriginal
-        lock.lock(); ended = true
-        if !flushTranslate && ready { sendJSON(["realtimeInput": ["audioStreamEnd": true]]) }
+        lock.lock(); ended = true; endedAt = Date()
+        if !flushTranslate && ready { endStreamLocked() }
         lock.unlock()
         let silence = Data(count: 3200)   // 100 ms of 16 kHz mono PCM16 silence to flush translate buffer
         let startedAt = Date()
-        for _ in 0..<60 {   // up to 6s
+        for tick in 0..<300 {   // up to 6s, 20 ms poll
             lock.lock()
             var done = finished || failed
             if !done && flushTranslate {
@@ -798,10 +826,13 @@ final class LiveSession {
                     done = true
                 }
             }
-            if !done && flushTranslate && ready { sendAudio(silence) }
+            if !done && !flushTranslate && translateTo.isEmpty && sawVoiceActivity && !speaking && !awaitingTranscript && !finals.isEmpty, let endedAt = endedAt, Date().timeIntervalSince(endedAt) >= 0.5 {
+                done = true
+            }
+            if !done && flushTranslate && ready && tick % 5 == 0 { sendAudio(silence) }   // at most every 100 ms
             lock.unlock()
             if done { break }
-            try? await Task.sleep(nanoseconds: 100_000_000)
+            try? await Task.sleep(nanoseconds: 20_000_000)
         }
         lock.lock()
         if flushTranslate && ready { sendJSON(["realtimeInput": ["audioStreamEnd": true]]) }
@@ -811,7 +842,7 @@ final class LiveSession {
             text = translated.joined().trimmingCharacters(in: .whitespacesAndNewlines)
             bad = text.isEmpty
         } else {
-            text = (finals + (interim.isEmpty ? [] : [interim])).joined().trimmingCharacters(in: .whitespacesAndNewlines)
+            text = Self.spaceJoined(finals + (interim.isEmpty ? [] : [interim]))
             bad = failed && text.isEmpty
         }
         let t = task; task = nil
@@ -959,7 +990,7 @@ final class Recorder {
         let fmt = input.outputFormat(forBus: 0)
         converter = AVAudioConverter(from: fmt, to: target)
         input.removeTap(onBus: 0)
-        input.installTap(onBus: 0, bufferSize: 4096, format: fmt) { [weak self] buf, _ in
+        input.installTap(onBus: 0, bufferSize: 1024, format: fmt) { [weak self] buf, _ in
             guard let self, let conv = self.converter else { return }
             let ratio = 16000.0 / fmt.sampleRate
             let cap = AVAudioFrameCount(Double(buf.frameLength) * ratio) + 16
@@ -3251,6 +3282,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     var swallowedPolishKeyCodes = Set<Int64>()
     var cancellables = Set<AnyCancellable>()
     var busy = false
+    var stopping = false
     var frontApp: String?
     var focus: FocusContext.Snapshot? = nil
     var startedAt = Date()
@@ -3618,7 +3650,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func begin() -> Bool {
         guard !busy, !recorder.recording else { return false }
         frontApp = NSWorkspace.shared.frontmostApplication?.localizedName
-        do { try recorder.start() } catch { hud.message("Mic error", kind: .error); hud.hide(after: 2); return false }
         let ls = LiveSession(translateTo: Config.translateTo); live = ls; ls.start()
         if Config.onlyMyVoice, let ref = Voiceprint.load(),
            let gate = VoiceGate(reference: ref, threshold: Config.voiceThreshold, emit: { ls.send($0) }) {
@@ -3628,25 +3659,48 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             voiceGate = nil
             recorder.onChunk = { ls.send($0) }
         }
-        focus = FocusContext.capture()   // after the mic starts so AX lookups don't delay it
+        do { try recorder.start() } catch {
+            ls.cancel(); live = nil; voiceGate = nil; recorder.onChunk = nil
+            hud.message("Mic error", kind: .error); hud.hide(after: 2); return false
+        }
         startedAt = Date()
         setIcon("mic.fill")
-        let editing = !(focus?.selected.isEmpty ?? true)
-        let translateLabel = (!editing ? Config.translateLanguageName() : nil).map { "Translating → \($0)" }
-        let listenLabel = translateLabel ?? (voiceGate != nil ? "Only you" : nil)
+        let listenLabel = Config.translateLanguageName().map { "Translating → \($0)" } ?? (voiceGate != nil ? "Only you" : nil)
         hud.listening(label: listenLabel)
         AppState.shared.phase = listenLabel ?? "Listening…"
+        focus = FocusContext.capture()   // after the mic starts so AX lookups don't delay it
+        let editing = !(focus?.selected.isEmpty ?? true)
+        if editing {
+            let correctedLabel = voiceGate != nil ? "Only you" : nil
+            if correctedLabel != listenLabel {
+                hud.listening(label: correctedLabel)
+                AppState.shared.phase = correctedLabel ?? "Listening…"
+            }
+        }
         return true
     }
 
     func end() {
-        guard recorder.recording else { return }
-        let (wav, secs) = recorder.stop()
-        setIcon("mic")
-        if secs < 0.4 { live?.cancel(); live = nil; voiceGate = nil; recorder.onChunk = nil; focus = nil; hud.hide(); AppState.shared.phase = "Ready"; return }   // accidental tap
+        guard recorder.recording, !stopping else { return }
+        if Date().timeIntervalSince(startedAt) < 0.4 {   // accidental tap: stop at once, no post-roll
+            _ = recorder.stop()
+            setIcon("mic")
+            live?.cancel(); live = nil; voiceGate = nil; recorder.onChunk = nil; focus = nil; hud.hide(); AppState.shared.phase = "Ready"; return
+        }
+        stopping = true
         busy = true
         hud.processing()
         AppState.shared.phase = "Transcribing…"
+        setIcon("mic")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in
+            self?.finishRecording()
+        }
+    }
+
+    private func finishRecording() {
+        stopping = false
+        guard recorder.recording else { busy = false; AppState.shared.phase = "Ready"; return }
+        let (wav, _) = recorder.stop()
         let app = frontApp
         let ctx = focus; focus = nil
         let ls = live; live = nil; recorder.onChunk = nil

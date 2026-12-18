@@ -47,7 +47,7 @@ An open-source alternative to Wispr Flow. Free on the Gemini API free tier; the 
 |---|---|---|
 | Live speech-to-text while you hold the key | `gemini-4-live` (fallback: `gemini-3.5-transcribe-live`) | Streams audio over a WebSocket; falls back automatically if the live stream fails |
 | Live translation (when *Translate to* is set) | `gemini-4-live-translate` | Streams audio and translates directly; falls back to batch transcribe + cleanup translation |
-| Cleanup, Polish (`⌥1`–`⌥3`, `⌃⌥P`), and Edit mode | `gemini-4-hydrogen` ⚡ `gemini-3.5-flash-lite` (fallback: `gemini-3.8-flash` → `gemini-3.6-flash`) | Text-only; races first and last model (hedge after 2.5 s or on primary failure, first wins, other cancelled); per-model timeouts (8s first, 3s middle, 6s last) |
+| Cleanup, Polish (`⌥1`–`⌥3`, `⌃⌥P`), and Edit mode | `gemini-3.1-flash-lite` ⚡ `gemini-3.5-flash-lite` (fallback: `gemini-3.8-flash` → `gemini-4-hydrogen`) | Text-only; races first and last model (hedge after 1.2 s or on primary failure, first wins, other cancelled); per-model timeouts (4s first for cleanup, 3s middle, 6s last) |
 | Short dictations (1–2 words) | none (skipped) | Saves ~1s; `DSCRIBE_SHORT_SKIP_WORDS` |
 | Fallback if the live connection fails | Same text model chain, audio upload | Batch mode; races first and last model; per-model timeouts (12s first, 8s middle, 30s last) |
 
@@ -66,7 +66,7 @@ hotkey down (Right ⌥ by default, or PadKey's ⌥ key from a phone)
   → LiveSession: streams audio to gemini-4-live (or gemini-4-live-translate) over a WebSocket
   → FocusContext: text around the cursor and the selection, read through Accessibility
 hotkey up
-  → live transcript → Gemini.cleanup (hydrogen ⚡ flash-lite race, cursor context, style, dictionary, snippets)
+  → live transcript → Gemini.cleanup (gemini-3.1-flash-lite ⚡ gemini-3.5-flash-lite race, cursor context, style, dictionary, snippets)
      (live failed: batch upload of the same, gated, audio)
   → Inserter: paste into the frontmost app, then restore the clipboard
   → HistoryStore (history.jsonl) · UsageStore (usage.jsonl, tokens and paid-tier cost) · Flow Bar "Done" / "Edited"
@@ -95,9 +95,9 @@ hotkey up
 
 ### Models & overrides
 
-Cleanup and Polish race the first model (`gemini-4-hydrogen`) against the last (`gemini-3.5-flash-lite`): the hedge starts after 2.5 s (or immediately if the primary fails), the first answer wins, and the other is cancelled. `gemini-3.8-flash` and `gemini-3.6-flash` are tried in order only as a last resort if both fail. Requests use `low` thinking for `gemini-4-*` and `gemini-3.8-*` and `minimal` for smaller flash models (retrying without `thinkingConfig` if a model rejects the thinking level).
+Cleanup and Polish race the first model (`gemini-3.1-flash-lite`) against the last (`gemini-3.5-flash-lite`): the hedge starts after 1.2 s (or immediately if the primary fails), the first answer wins, and the other is cancelled. `gemini-3.8-flash` → `gemini-4-hydrogen` are tried in order only as a last resort if both fail. Requests use `thinkingBudget: 0` for `gemini-3.1-*` and `gemini-2.5-*`, `low` thinking for `gemini-4-*` and `gemini-3.8-*`, and `minimal` for smaller flash models (retrying without `thinkingConfig` if a model rejects the thinking level or budget).
 
-`DSCRIBE_HEDGE_MS` overrides the hedge delay in milliseconds (default `2500` = 2.5 s; `0` disables racing and tries models sequentially). To override the text model chain, put model names in `~/.dscribe/models` (one per line or comma-separated) or set `DSCRIBE_MODELS` (comma-separated). `DSCRIBE_LIVE_MODEL` and `DSCRIBE_TRANSLATE_MODEL` override the live streaming and live translation models.
+`DSCRIBE_HEDGE_MS` overrides the hedge delay in milliseconds (default `1200` = 1.2 s; `0` disables racing and tries models sequentially). To override the text model chain, put model names in `~/.dscribe/models` (one per line or comma-separated) or set `DSCRIBE_MODELS` (comma-separated). `DSCRIBE_LIVE_MODEL` and `DSCRIBE_TRANSLATE_MODEL` override the live streaming and live translation models.
 
 ## Privacy
 
