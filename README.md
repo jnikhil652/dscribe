@@ -47,7 +47,7 @@ An open-source alternative to Wispr Flow. Free on the Gemini API free tier; the 
 |---|---|---|
 | Live speech-to-text while you hold the key | `gemini-4-live` (fallback: `gemini-3.5-transcribe-live`) | Streams audio over a WebSocket; falls back automatically if the live stream fails |
 | Live translation (when *Translate to* is set) | `gemini-4-live-translate` | Streams audio and translates directly; falls back to batch transcribe + cleanup translation |
-| Cleanup, Polish (`⌥1`–`⌥3`, `⌃⌥P`), and Edit mode | `gemini-3.1-flash-lite` ⚡ `gemini-3.5-flash-lite` (fallback: `gemini-3.8-flash` → `gemini-4-hydrogen`) | Text-only; races first and last model (hedge after 0.6 s for cleanup, 1.2 s otherwise, or on primary failure; first wins, other cancelled); per-model timeouts (4s first for cleanup, 3s middle, 6s last) |
+| Cleanup, Polish (`⌥1`–`⌥3`, `⌃⌥P`), and Edit mode | `gemini-3.1-flash-lite` ⚡ `gemini-3.5-flash-lite` (fallback: `gemini-3.8-flash` → `gemini-4-hydrogen`) | Text-only; races first and last model (hedge after 0.6 s for cleanup, 1.2 s otherwise, or on primary failure; first wins, other cancelled); per-model timeouts (4s first for cleanup, 3s middle, 6s last). Plain dictation stops waiting after about 2 s and pastes the live transcript |
 | Short dictations (1–2 words) | none (skipped) | Saves ~1s; `DSCRIBE_SHORT_SKIP_WORDS` |
 | Already clean transcripts (up to 40 words) | none (skipped) | No fillers, repeats, corrections, numbers, spoken punctuation, snippets or dictionary sound-alikes; `DSCRIBE_ALWAYS_CLEAN=1` turns this off |
 | Fallback if the live connection fails or misses speech | Same text model chain, audio upload | Batch mode; races first and last model; per-model timeouts (12s first, 8s middle, 30s last) |

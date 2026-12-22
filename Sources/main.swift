@@ -243,7 +243,7 @@ enum Gemini {
             styleRules = """
             - Remove filler words (um, uh, like, you know) and stutters/repeated words.
             - Apply self-corrections: when the speaker revises themselves ("3 pm, no wait, 4 pm"), keep only the final version.
-            - Otherwise keep every word, especially the first and last ones. An opening name or single word ("Priya, please…") is content, not a false start.
+            - Otherwise keep every word, especially the first and last ones. An opening name or single word ("Priya, please…") is content, not a false start. Do not swap the speaker's words for synonyms.
             """
         case .rambler:
             styleRules = """
@@ -385,6 +385,16 @@ enum Gemini {
         return (startsSentence || afterNewline) ? text.prefix(1).uppercased() + text.dropFirst() : text
     }
 
+    /// Opens the HTTPS connection while the user is still speaking, so cleanup doesn't pay for the handshake. Uses no tokens.
+    static func preconnect() {
+        guard let key = Config.apiKey, let model = Config.models.first,
+              let url = URL(string: "https://generativelanguage.googleapis.com/v1beta/models/\(model)") else { return }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 5
+        req.setValue(key, forHTTPHeaderField: "x-goog-api-key")
+        URLSession.shared.dataTask(with: req).resume()
+    }
+
     /// Text-only cleanup of a raw live transcript. Falls back to the raw text on any failure.
     static func cleanup(raw: String, appName: String?, context: FocusContext.Snapshot? = nil, translateTo: String? = nil, alreadyTranslated: Bool = false) async -> (text: String, model: String, edited: Bool) {
         guard let key = Config.apiKey, !raw.trimmingCharacters(in: .whitespaces).isEmpty else { return (raw, "raw", false) }
@@ -401,7 +411,25 @@ enum Gemini {
             "contents": [["parts": [["text": raw]]]],
             "generationConfig": ["temperature": 0]
         ]
-        if case .success(let res) = await generate(key: key, body: body, primaryTimeout: 4, middleTimeout: 3, lastTimeout: 6, kind: translating ? "translate" : "dictation", hedgeDefault: 0.6) {
+        let run = { await generate(key: key, body: body, primaryTimeout: 4, middleTimeout: 3, lastTimeout: 6, kind: translating ? "translate" : "dictation", hedgeDefault: 0.6) }
+        let result: Result<(text: String, model: String), Failure>
+        if translating || !(context?.selected.isEmpty ?? true) || Config.style == .rambler {
+            result = await run()
+        } else {
+            // A slow model must not hold up plain dictation: after the limit the live transcript is good enough
+            let limit = 2.0 + Double(raw.count) / 600
+            result = await withTaskGroup(of: Result<(text: String, model: String), Failure>.self) { group in
+                group.addTask { await run() }
+                group.addTask {
+                    try? await Task.sleep(nanoseconds: UInt64(limit * 1_000_000_000))
+                    return .failure(Failure(description: "cleanup took over \(limit) s"))
+                }
+                let first = await group.next()!
+                group.cancelAll()
+                return first
+            }
+        }
+        if case .success(let res) = result {
             let p = parse(res.text)
             let guarded = translating || p.edited || Config.style == .rambler ? p.text : TextGuard.restoreEdges(raw: raw, cleaned: p.text)
             return (expandSnippets(guarded), res.model, p.edited)
@@ -614,8 +642,9 @@ enum Gemini {
 enum TextGuard {
     private static let fillers: Set<String> = ["um", "umm", "uh", "uhh", "erm", "er", "hmm", "mm", "ah", "like", "you", "know"]
     private static let commands: Set<String> = ["comma", "period", "full", "stop", "colon", "semicolon", "question", "mark", "exclamation", "open", "close", "quote", "new", "line", "paragraph"]
+    private static let spokenPunctuation = ["comma", "period", "colon", "semicolon", "full stop", "question mark", "exclamation mark", "open quote", "close quote", "new line", "new paragraph"]
     private static let corrections: Set<String> = ["no", "wait", "actually", "sorry", "mean", "rather", "scratch", "undo", "delete", "instead", "correction", "nahi", "nahin", "matlab"]
-    private static let numbers: Set<String> = ["zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve", "thirteen", "fourteen", "fifteen", "sixteen", "seventeen", "eighteen", "nineteen", "twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety", "hundred", "thousand", "lakh", "crore", "million", "percent", "dollars", "rupees", "at", "dot", "slash", "dash", "hyphen", "underscore", "hash"]
+    private static let numbers: Set<String> = ["zero", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve", "thirteen", "fourteen", "fifteen", "sixteen", "seventeen", "eighteen", "nineteen", "twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety", "hundred", "thousand", "lakh", "crore", "million", "percent", "dollars", "rupees", "dot", "slash", "dash", "hyphen", "underscore", "hash"]
 
     private static func tokens(_ s: String) -> [(text: String, norm: String)] {
         s.split(whereSeparator: { $0.isWhitespace }).map { (String($0), String($0.lowercased().filter { $0.isLetter || $0.isNumber })) }.filter { !$0.1.isEmpty }
@@ -662,8 +691,10 @@ enum TextGuard {
            context?.before.last?.isNewline != true { return false }
         let w = tokens(text).map { $0.norm }
         guard (1...40).contains(w.count) else { return false }
-        let special = fillers.subtracting(["you"]).union(commands).union(corrections).union(numbers)
+        let special = fillers.subtracting(["you"]).union(corrections).union(numbers)
         if w.contains(where: { special.contains($0) }) { return false }
+        let joined = " " + w.joined(separator: " ") + " "
+        if spokenPunctuation.contains(where: { joined.contains(" \($0) ") }) { return false }
         for i in w.indices.dropFirst() where w[i] == w[i - 1] { return false }
         for i in w.indices.dropFirst(3) where w[i] == w[i - 2] && w[i - 1] == w[i - 3] { return false }
         let terms = Config.dictionary.filter { !$0.hasPrefix("#") }
@@ -681,7 +712,8 @@ enum TextGuard {
             for j in i..<min(words.count, i + longest) {
                 run += words[j]
                 let k = soundKey(run)
-                if k == key || (key.count >= 4 && abs(k.count - key.count) <= 1 && distance(k, key) <= 1) { return true }
+                let slack = key.count >= 7 ? 1 : 0
+                if k == key || (slack > 0 && abs(k.count - key.count) <= slack && distance(k, key) <= slack) { return true }
             }
         }
         return false
@@ -691,8 +723,9 @@ enum TextGuard {
         let t = s.lowercased().filter { $0.isLetter || $0.isNumber }.replacingOccurrences(of: "ph", with: "f")
         let same: [Character: Character] = ["v": "f", "c": "k", "q": "k", "z": "s", "j": "g", "b": "p", "d": "t", "l": "r"]
         var out: [Character] = []
-        for ch in t where !"aeiouyhw".contains(ch) {
-            let m = same[ch] ?? ch
+        // Vowels all become "a" but stay in place: without them "play" and "blue" sound like "wabblo"
+        for ch in t where ch != "h" {
+            let m = "aeiouy".contains(ch) ? "a" : (same[ch] ?? ch)
             if out.last != m { out.append(m) }
         }
         return out
@@ -3870,6 +3903,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard !busy, !recorder.recording else { return false }
         frontApp = NSWorkspace.shared.frontmostApplication?.localizedName
         let ls = LiveSession(translateTo: Config.translateTo); live = ls; ls.start()
+        Gemini.preconnect()
         if Config.onlyMyVoice, let ref = Voiceprint.load(),
            let gate = VoiceGate(reference: ref, threshold: Config.voiceThreshold, emit: { ls.send($0) }) {
             voiceGate = gate
@@ -4084,7 +4118,7 @@ if args.count >= 3, args[1] == "--live" {
     let sem = DispatchSemaphore(value: 0)
     let ctx = testContext()
     Task {
-        let ls = LiveSession(); ls.start()
+        let ls = LiveSession(); ls.start(); Gemini.preconnect()
         var i = pcm.startIndex
         while i < pcm.endIndex {
             let e = min(i + 3200, pcm.endIndex); ls.send(Data(pcm[i..<e])); i = e
