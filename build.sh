@@ -29,5 +29,9 @@ cat > "$APP/Contents/Info.plist" <<PL
 PL
 # SIGN_IDENTITY: a stable (e.g. self-signed) code-signing identity. With ad-hoc signing ("-") macOS ties
 # Accessibility/Microphone grants to the exact binary hash, so every update would silently lose them.
-codesign --force --sign "${SIGN_IDENTITY:--}" ${KEYCHAIN:+--keychain "$KEYCHAIN"} "$APP"
+# A Developer ID identity also gets the hardened runtime and a secure timestamp, which notarization requires;
+# the hardened runtime blocks the microphone unless the entitlement is present.
+HARDENED=()
+case "${SIGN_IDENTITY:-}" in "Developer ID"*) HARDENED=(--options runtime --timestamp --entitlements assets/DScribe.entitlements);; esac
+codesign --force --sign "${SIGN_IDENTITY:--}" ${KEYCHAIN:+--keychain "$KEYCHAIN"} ${HARDENED[@]+"${HARDENED[@]}"} "$APP"
 echo "Built $PWD/$APP ($(lipo -archs "$APP/Contents/MacOS/DScribe"))"
