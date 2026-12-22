@@ -21,6 +21,7 @@ An open-source alternative to Wispr Flow. Free on the Gemini API free tier; the 
 - **Only my voice.** Enroll your voice once (~20 s) in the app window's *Only my voice* panel (macOS 14+). While dictating, ~1 s audio blocks are matched against your voiceprint and blocks dominated by another voice are replaced with silence (not deleted) before reaching Gemini. The speaker model (~15 MB; see [NOTICE.md](NOTICE.md)) downloads on first use to `~/.dscribe/models/`, and your voiceprint is saved to `~/.dscribe/voiceprint.json`. Adjust the *Strictness* slider (default `0.45`), override with `DSCRIBE_ONLY_MY_VOICE=1` / `DSCRIBE_VOICE_THRESHOLD`, or enable a per-block score log with `touch ~/.dscribe/voicegate.debug` (writes to `~/.dscribe/voicegate.log`). *Limitation:* people talking at the exact same time as you are not separated yet (only blocks dominated by another voice are silenced); a close mic helps most.
 - **Cursor-aware.** Reads the text around your cursor, so new dictation matches what's already there: capitalization, names, language and tone. A space is added automatically when you continue a word.
 - **Edit mode.** Select text, hold the hotkey (Right Option by default) and say what to do with it: *"make this more formal"* or *"translate to Hindi"*. The selection is replaced with the edited text and the Flow Bar shows *Edited*. Plain dictation still replaces the selection with your words.
+- **Command mode.** Hold the hotkey **+ ⇧** (or press ⇧ while already holding it), say what you want, release. With text selected, the result replaces it (*"make this shorter"*, *"reply politely that I can't make it"*); a question about it (*"what does this mean?"*) copies the answer to the clipboard and leaves your text alone. With nothing selected, DScribe writes new text at the cursor (*"write a thank-you note to Priya"*). Unlike Edit mode, what you say is always treated as an instruction, and selections in Electron and web apps are found with a `⌘C` fallback. If something fails, your text is unchanged; if you switch apps before it finishes, the result is copied instead of pasted. Selections up to 12,000 characters. If your hotkey is Right ⇧, use ⌃ instead. On by default; turn it off in the *Hotkey* panel.
 - Personal dictionary for names and jargon: `~/.dscribe/dictionary.txt`. Phonetic matching also rewrites sound-alikes to the dictionary spelling (f/ph, c/k, Mac/Mc, split or merged words, e.g. "Git Hub" → "GitHub").
 - **Snippets.** Say a trigger phrase and DScribe pastes its expansion. Define them in `~/.dscribe/snippets.txt`, one `trigger => expansion` per line, e.g. `my calendly => https://calendly.com/your-name/30min`. Triggers also work mid-sentence; *Edit Snippets…* opens the file.
 - **Saved, searchable history.** Dictations are saved to `~/.dscribe/history.jsonl` (pruned to the newest 2000) and can be searched in the app window's *History* panel.
@@ -47,7 +48,7 @@ An open-source alternative to Wispr Flow. Free on the Gemini API free tier; the 
 |---|---|---|
 | Live speech-to-text while you hold the key | `gemini-4-live` (fallback: `gemini-3.5-transcribe-live`) | Streams audio over a WebSocket; falls back automatically if the live stream fails |
 | Live translation (when *Translate to* is set) | `gemini-4-live-translate` | Streams audio and translates directly; falls back to batch transcribe + cleanup translation |
-| Cleanup, Polish (`⌥1`–`⌥3`, `⌃⌥P`), and Edit mode | `gemini-3.1-flash-lite` ⚡ `gemini-3.5-flash-lite` (fallback: `gemini-3.8-flash` → `gemini-4-hydrogen`) | Text-only; races first and last model (hedge after 0.6 s for cleanup, 1.2 s otherwise, or on primary failure; first wins, other cancelled); per-model timeouts (4s first for cleanup, 3s middle, 6s last). Plain dictation stops waiting after about 2 s and pastes the live transcript |
+| Cleanup, Polish (`⌥1`–`⌥3`, `⌃⌥P`), Edit mode and Command mode | `gemini-3.1-flash-lite` ⚡ `gemini-3.5-flash-lite` (fallback: `gemini-3.8-flash` → `gemini-4-hydrogen`) | Text-only; races first and last model (hedge after 0.6 s for cleanup, 1.2 s otherwise, or on primary failure; first wins, other cancelled); per-model timeouts (4s first for cleanup, 3s middle, 6s last). Plain dictation stops waiting after about 2 s and pastes the live transcript |
 | Short dictations (1–2 words) | none (skipped) | Saves ~1s; `DSCRIBE_SHORT_SKIP_WORDS` |
 | Already clean transcripts (up to 40 words) | none (skipped) | No fillers, repeats, corrections, numbers, spoken punctuation, snippets or dictionary sound-alikes; `DSCRIBE_ALWAYS_CLEAN=1` turns this off |
 | Fallback if the live connection fails or misses speech | Same text model chain, audio upload | Batch mode; races first and last model; per-model timeouts (12s first, 8s middle, 30s last) |
@@ -56,7 +57,7 @@ The cleanup step also receives the text around your cursor (and the selection in
 
 **First and last words.** The mic stays open for 60 s after a dictation (the macOS mic indicator stays on), so the next one starts instantly and includes the 300 ms before the key press. That audio stays in memory and is dropped unless you dictate. Bluetooth mics are never kept open. Change it with `defaults write fun.buildverse.dscribe micWarmSeconds -float 0` (0 = off) and relaunch. After release, recording continues for 0.2 s, or up to 0.5 s while you are still speaking. Words that cleanup drops from the start or end are put back unless they are fillers, repeats or corrections.
 
-**Finding lost words.** Each line in `~/.dscribe/history.jsonl` also has `raw` (the live transcript before cleanup) and `ms` (time after key release: `tail`, `live`, `cleanup`, `total`).
+**Finding lost words.** Each line in `~/.dscribe/history.jsonl` also has `raw` (the live transcript before cleanup) and `ms` (time after key release: `tail`, `live`, `cleanup`, `total`). Command mode entries have the spoken instruction in `raw` and `command` instead of `cleanup`.
 
 ### Architecture
 
@@ -81,7 +82,7 @@ hotkey up
 | `Recorder` + `AudioGain` | Mic capture and automatic gain; hands 16 kHz chunks to the gate or straight to the live session |
 | `VoiceGate`, `Voiceprint`, `SpeakerModel` | *Only my voice*: voiceprint from enrollment, per-block speaker matching, model download on first use (macOS 14+) |
 | `LiveSession` / `Gemini` | Live streaming, batch transcribe, cleanup / Polish / edit with the hedged model race |
-| `FocusContext` / `Inserter` | Read the text around the cursor; paste the result |
+| `FocusContext` / `Selection` / `Inserter` | Read the text around the cursor; read the whole selection (Accessibility, then `⌘C`); paste the result |
 | `HUD` | Flow Bar: a Core Animation pill, its 60 fps timer runs only while listening or processing |
 | `UsageStore`, `HistoryStore` | Local JSONL files in `~/.dscribe/` (usage kept 400 days) |
 | `Updater` | GitHub Releases check, DMG download, SHA-256 + signature checks, in-place swap |
@@ -104,7 +105,7 @@ Cleanup and Polish race the first model (`gemini-3.1-flash-lite`) against the la
 
 ## Privacy
 
-Audio goes straight from your Mac to the Google Gemini API using your own key. If *Only my voice* is enabled, your voiceprint and speaker model stay on your Mac and voice matching runs locally; only the gated audio goes to Gemini. The text around your cursor (up to ~600 characters before, ~300 after, and any selection) is also sent to the Gemini API with each dictation that goes through cleanup; DScribe never reads it from password fields. DScribe has no server and no telemetry. Your key never leaves your machine except in requests to Google. Free-tier Gemini usage may be used by Google to improve its products — use a paid key if that matters to you. Snippet expansions stay on your Mac (only trigger phrases are sent), and history is stored only locally in `~/.dscribe/history.jsonl` (turn off *Save history* to stop, *Clear…* to delete).
+Audio goes straight from your Mac to the Google Gemini API using your own key. If *Only my voice* is enabled, your voiceprint and speaker model stay on your Mac and voice matching runs locally; only the gated audio goes to Gemini. The text around your cursor (up to ~600 characters before, ~300 after, and any selection) is also sent to the Gemini API with each dictation that goes through cleanup, and with each command; DScribe never reads it from password fields. DScribe has no server and no telemetry. Your key never leaves your machine except in requests to Google. Free-tier Gemini usage may be used by Google to improve its products — use a paid key if that matters to you. Snippet expansions stay on your Mac (only trigger phrases are sent), and history is stored only locally in `~/.dscribe/history.jsonl` (turn off *Save history* to stop, *Clear…* to delete).
 
 ## Build from source
 
@@ -119,6 +120,7 @@ Requires Xcode command-line tools (Swift 5.9+). Headless pipeline test (no mic n
 ```sh
 DScribe.app/Contents/MacOS/DScribe --live sample.wav [AppName]   # 16 kHz mono PCM16 WAV
 DSCRIBE_CONTEXT_SELECTED="hey can u send it" DScribe.app/Contents/MacOS/DScribe --live sample.wav Slack   # fake a selection (edit mode)
+DSCRIBE_CONTEXT_SELECTED="hey can u send it" DScribe.app/Contents/MacOS/DScribe --command "make this formal" Mail   # command mode without the mic
 DScribe.app/Contents/MacOS/DScribe --guard "Zebra, please call" "Please call"   # offline: first/last word guard
 DScribe.app/Contents/MacOS/DScribe --voice-score enroll.wav test.wav [blockSeconds=1.0]   # score speaker similarity per block
 ```
@@ -134,7 +136,7 @@ Updater test (no UI): `DScribe.app/Contents/MacOS/DScribe --check-update [--inst
 ## Limitations / roadmap
 
 - Spoken punctuation commands ("comma", "new paragraph") are unreliable because the live model drops them.
-- Edit mode needs a selection; voice undo ("scratch that") and custom style instructions are planned.
+- Edit mode needs a selection (Command mode doesn't); voice undo ("scratch that") and custom style instructions are planned.
 - Not affiliated with Wispr.
 
 ## License
