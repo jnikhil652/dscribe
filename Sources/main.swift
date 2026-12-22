@@ -75,9 +75,10 @@ struct Config {
         return ["gemini-3.1-flash-lite", "gemini-3.8-flash", "gemini-4-hydrogen", "gemini-3.5-flash-lite"]
     }
     /// Delay before starting the last model as a hedged race in parallel (0 disables racing). DSCRIBE_HEDGE_MS overrides; default 1.2s.
-    static var hedgeDelay: TimeInterval {
+    /// Text cleanup uses a shorter default (0.6s): the primary normally answers in under a second.
+    static func hedgeDelay(default d: TimeInterval) -> TimeInterval {
         if let s = ProcessInfo.processInfo.environment["DSCRIBE_HEDGE_MS"], let ms = Double(s) { return max(0, ms / 1000) }
-        return 1.2
+        return d
     }
     /// gemini-3.1-* and gemini-2.5-* use thinkingBudget 0 (fastest); gemini-4-* and gemini-3.8-* reject "minimal" thinkingLevel (HTTP 400), so they use "low"; smaller flash models accept "minimal".
     static func thinking(for model: String) -> [String: Any] {
@@ -242,6 +243,7 @@ enum Gemini {
             styleRules = """
             - Remove filler words (um, uh, like, you know) and stutters/repeated words.
             - Apply self-corrections: when the speaker revises themselves ("3 pm, no wait, 4 pm"), keep only the final version.
+            - Otherwise keep every word, especially the first and last ones. An opening name or single word ("Priya, please…") is content, not a false start.
             """
         case .rambler:
             styleRules = """
@@ -392,15 +394,17 @@ enum Gemini {
             let spoken = normalize(raw)
             if !spoken.isEmpty, let sn = Config.snippets.first(where: { normalize($0.trigger) == spoken }) { return (sn.expansion, "snippet", false) }
             if let q = quickClean(raw: raw, context: context) { return (q, "short", false) }
+            if TextGuard.isAlreadyClean(raw, context: context) { return (raw.trimmingCharacters(in: .whitespacesAndNewlines), "asis", false) }
         }
         let body: [String: Any] = [
             "systemInstruction": ["parts": [["text": prompt(appName: appName, rawText: true, context: context, translateTo: translating ? translateTo : nil, alreadyTranslated: alreadyTranslated)]]],
             "contents": [["parts": [["text": raw]]]],
             "generationConfig": ["temperature": 0]
         ]
-        if case .success(let res) = await generate(key: key, body: body, primaryTimeout: 4, middleTimeout: 3, lastTimeout: 6, kind: translating ? "translate" : "dictation") {
+        if case .success(let res) = await generate(key: key, body: body, primaryTimeout: 4, middleTimeout: 3, lastTimeout: 6, kind: translating ? "translate" : "dictation", hedgeDefault: 0.6) {
             let p = parse(res.text)
-            return (expandSnippets(p.text), res.model, p.edited)
+            let guarded = translating || p.edited || Config.style == .rambler ? p.text : TextGuard.restoreEdges(raw: raw, cleaned: p.text)
+            return (expandSnippets(guarded), res.model, p.edited)
         }
         return (raw, "raw", false)
     }
@@ -523,10 +527,10 @@ enum Gemini {
     }
 
     /// Races primary (first) against hedge (last) after Config.hedgeDelay, then falls back through middle models in order.
-    private static func generate(key: String, body: [String: Any], primaryTimeout: TimeInterval, middleTimeout: TimeInterval, lastTimeout: TimeInterval, kind: String, audioSeconds: Double = 0) async -> Result<(text: String, model: String), Failure> {
+    private static func generate(key: String, body: [String: Any], primaryTimeout: TimeInterval, middleTimeout: TimeInterval, lastTimeout: TimeInterval, kind: String, audioSeconds: Double = 0, hedgeDefault: TimeInterval = 1.2) async -> Result<(text: String, model: String), Failure> {
         let models = Config.models
         guard !models.isEmpty else { return .failure(Failure(description: "no models")) }
-        let delay = Config.hedgeDelay
+        let delay = Config.hedgeDelay(default: hedgeDefault)
         guard models.count >= 2, let primary = models.first, let hedge = models.last, primary != hedge, delay > 0 else {
             var lastErr = "no models"
             for (i, model) in models.enumerated() {
@@ -605,6 +609,108 @@ enum Gemini {
     }
 }
 
+// MARK: - Local checks around the cleanup model
+
+enum TextGuard {
+    private static let fillers: Set<String> = ["um", "umm", "uh", "uhh", "erm", "er", "hmm", "mm", "ah", "like", "you", "know"]
+    private static let commands: Set<String> = ["comma", "period", "full", "stop", "colon", "semicolon", "question", "mark", "exclamation", "open", "close", "quote", "new", "line", "paragraph"]
+    private static let corrections: Set<String> = ["no", "wait", "actually", "sorry", "mean", "rather", "scratch", "undo", "delete", "instead", "correction", "nahi", "nahin", "matlab"]
+    private static let numbers: Set<String> = ["zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve", "thirteen", "fourteen", "fifteen", "sixteen", "seventeen", "eighteen", "nineteen", "twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety", "hundred", "thousand", "lakh", "crore", "million", "percent", "dollars", "rupees", "at", "dot", "slash", "dash", "hyphen", "underscore", "hash"]
+
+    private static func tokens(_ s: String) -> [(text: String, norm: String)] {
+        s.split(whereSeparator: { $0.isWhitespace }).map { (String($0), String($0.lowercased().filter { $0.isLetter || $0.isNumber })) }.filter { !$0.1.isEmpty }
+    }
+
+    /// Puts back up to 4 words that cleanup dropped from the very start or end of the transcript.
+    /// Leaves fillers, spoken punctuation, repeats, restarts and self-corrections removed.
+    static func restoreEdges(raw: String, cleaned: String) -> String {
+        let r = tokens(raw), c = tokens(cleaned)
+        guard c.count >= 2, r.count > c.count else { return cleaned }
+        let droppable = fillers.union(commands)
+        var out = cleaned
+        // Start: the cleaned text begins at raw word k
+        if let k = (0...min(4, r.count - 2)).first(where: { r[$0].norm == c[0].norm && r[$0 + 1].norm == c[1].norm }), k > 0,
+           !r.prefix(k + 4).contains(where: { corrections.contains($0.norm) }),
+           !r.prefix(k).contains(where: { $0.norm == r[k].norm }),
+           let from = r.prefix(k).firstIndex(where: { !droppable.contains($0.norm) }) {
+            let lead = r[from..<k].map { $0.text }.joined(separator: " ")
+            if let f = r[k].text.first, f.isLowercase { out = out.prefix(1).lowercased() + out.dropFirst() }
+            out = lead + " " + out
+        }
+        // End: the cleaned text stops at raw word k
+        let n = r.count, a = c[c.count - 2].norm, b = c[c.count - 1].norm
+        if let k = (max(1, n - 5)..<n).last(where: { r[$0].norm == b && r[$0 - 1].norm == a }), k < n - 1,
+           !r.suffix(n - k + 3).contains(where: { corrections.contains($0.norm) }),
+           !r[(k + 1)...].contains(where: { $0.norm == r[k].norm }),
+           let to = r[(k + 1)...].lastIndex(where: { !droppable.contains($0.norm) }) {
+            while let l = out.last, l.isWhitespace || ".?!,।".contains(l) { out.removeLast() }
+            let punct = String(r[k].text.reversed().prefix(while: { ".?!,;:।".contains($0) }).reversed())
+            out += punct + " " + r[(k + 1)...to].map { $0.text }.joined(separator: " ")
+        }
+        return out
+    }
+
+    /// True when the live transcript is already punctuated plain text with nothing for the model to fix.
+    static func isAlreadyClean(_ raw: String, context: FocusContext.Snapshot?) -> Bool {
+        if ProcessInfo.processInfo.environment["DSCRIBE_ALWAYS_CLEAN"] == "1" { return false }
+        guard Config.style != .rambler, context?.selected.isEmpty ?? true else { return false }
+        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let first = text.first, first.isUppercase, let last = text.last, ".?!".contains(last),
+              !text.contains(where: { $0.isNumber }) else { return false }
+        // Continuing a sentence needs the model to match capitalization
+        if let prev = context?.before.last(where: { !$0.isWhitespace }), !".?!".contains(prev),
+           context?.before.last?.isNewline != true { return false }
+        let w = tokens(text).map { $0.norm }
+        guard (1...40).contains(w.count) else { return false }
+        let special = fillers.subtracting(["you"]).union(commands).union(corrections).union(numbers)
+        if w.contains(where: { special.contains($0) }) { return false }
+        for i in w.indices.dropFirst() where w[i] == w[i - 1] { return false }
+        for i in w.indices.dropFirst(3) where w[i] == w[i - 2] && w[i - 1] == w[i - 3] { return false }
+        let terms = Config.dictionary.filter { !$0.hasPrefix("#") }
+        if terms.contains(where: { !text.contains($0) && soundsPresent($0, in: w) }) { return false }
+        return !Config.snippets.contains { soundsPresent($0.trigger, in: w) }
+    }
+
+    /// Whether some run of words sounds like the term (loose on purpose: a false hit only costs a model call).
+    private static func soundsPresent(_ term: String, in words: [String]) -> Bool {
+        let key = soundKey(term)
+        guard !key.isEmpty else { return false }
+        let longest = max(3, term.split(separator: " ").count + 1)
+        for i in words.indices {
+            var run = ""
+            for j in i..<min(words.count, i + longest) {
+                run += words[j]
+                let k = soundKey(run)
+                if k == key || (key.count >= 4 && abs(k.count - key.count) <= 1 && distance(k, key) <= 1) { return true }
+            }
+        }
+        return false
+    }
+
+    private static func soundKey(_ s: String) -> [Character] {
+        let t = s.lowercased().filter { $0.isLetter || $0.isNumber }.replacingOccurrences(of: "ph", with: "f")
+        let same: [Character: Character] = ["v": "f", "c": "k", "q": "k", "z": "s", "j": "g", "b": "p", "d": "t", "l": "r"]
+        var out: [Character] = []
+        for ch in t where !"aeiouyhw".contains(ch) {
+            let m = same[ch] ?? ch
+            if out.last != m { out.append(m) }
+        }
+        return out
+    }
+
+    private static func distance(_ a: [Character], _ b: [Character]) -> Int {
+        var row = Array(0...b.count)
+        for i in a.indices {
+            var diag = row[0]; row[0] = i + 1
+            for j in b.indices {
+                let v = min(row[j] + 1, row[j + 1] + 1, diag + (a[i] == b[j] ? 0 : 1))
+                diag = row[j + 1]; row[j + 1] = v
+            }
+        }
+        return row[b.count]
+    }
+}
+
 // MARK: - Live transcription (gemini-4-live over WebSocket, fallback to gemini-3.5-transcribe-live)
 
 final class LiveSession {
@@ -615,8 +721,15 @@ final class LiveSession {
     private var task: URLSessionWebSocketTask?
     private let lock = NSLock()
     private var ready = false, ended = false, finished = false, failed = false, didFallback = false
-    private var endedAt: Date?
-    private var speaking = false, awaitingTranscript = false, sawVoiceActivity = false
+    // Speech segments the server opened (ACTIVITY_START) that have no transcript yet. The transcript usually
+    // arrives just BEFORE its ACTIVITY_END, so ACTIVITY_END must never be read as "a transcript is still coming".
+    private var openSegments = 0
+    private var speaking = false, sawVoiceActivity = false, flushingTranslate = false
+    private var lastEventAt = Date()
+    private var streamBytes = 0            // sent on this connection; the server's audioOffset counts from here
+    private var voicedBytes = 0, lastVoiceOffset = 0.0, segmentEndOffset = -1.0
+    /// What was heard so far when finish() returned nil for an incomplete transcript.
+    private(set) var partial = ""
     private var activeModel = LiveSession.model
     private var apiKey: String?
     private var pending: [Data] = []
@@ -652,7 +765,8 @@ final class LiveSession {
             failed = true; return
         }
         activeModel = model
-        speaking = false; awaitingTranscript = false; sawVoiceActivity = false
+        speaking = false; sawVoiceActivity = false; openSegments = 0
+        streamBytes = 0; voicedBytes = 0; lastVoiceOffset = 0; segmentEndOffset = -1
         c.queryItems = [URLQueryItem(name: "key", value: key)]
         let t = URLSession.shared.webSocketTask(with: c.url!)
         task = t; t.resume()
@@ -709,6 +823,12 @@ final class LiveSession {
 
     private func sendAudio(_ d: Data) {
         bytesSent += d.count
+        streamBytes += d.count
+        let level = d.withUnsafeBytes { raw -> Float in
+            let b = raw.bindMemory(to: Int16.self)
+            return b.baseAddress.map { AudioGain.rms($0, count: b.count) } ?? 0
+        }
+        if level > AudioGain.voiceRms { voicedBytes += d.count; lastVoiceOffset = Double(streamBytes) / 32000 }
         sendJSON(["realtimeInput": ["audio": ["data": d.base64EncodedString(), "mimeType": "audio/pcm;rate=16000"]]])
     }
 
@@ -761,25 +881,26 @@ final class LiveSession {
             }
         }
         if j["setupComplete"] != nil {
-            ready = true
+            ready = true; lastEventAt = Date()
             if translateTo.isEmpty { sendAudio(Data(count: 9600)) }
             for p in pending { sendAudio(p) }
             pending.removeAll()
-            if ended && translateTo.isEmpty { endStreamLocked() }
+            if ended && !flushingTranslate { endStreamLocked() }
         }
         if let va = j["voiceActivity"] as? [String: Any] {
-            sawVoiceActivity = true
+            sawVoiceActivity = true; lastEventAt = Date()
             switch va["type"] as? String {
-            case "ACTIVITY_START": speaking = true
-            case "ACTIVITY_END": speaking = false; awaitingTranscript = true
+            case "ACTIVITY_START": speaking = true; openSegments += 1
+            case "ACTIVITY_END":
+                speaking = false
+                if let o = va["audioOffset"] as? String, let sec = Double(o.replacingOccurrences(of: "s", with: "")) { segmentEndOffset = sec }
             default: break
             }
         }
         if let sc = j["serverContent"] as? [String: Any] {
             if let t = (sc["inputTranscription"] as? [String: Any])?["text"] as? String {
                 finals.append(t); interim = ""; audioBuffer.removeAll()
-                if !t.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { lastInputAt = Date(); awaitingTranscript = false }
-                if ended && translateTo.isEmpty && !speaking && !awaitingTranscript { finished = true }
+                if !t.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { lastInputAt = Date(); lastEventAt = Date(); openSegments = max(0, openSegments - 1) }
             }
             if let t = (sc["interimInputTranscription"] as? [String: Any])?["text"] as? String { interim = t }
             if let t = (sc["outputTranscription"] as? [String: Any])?["text"] as? String {
@@ -794,7 +915,7 @@ final class LiveSession {
                     }
                 }
             }
-            if (sc["generationComplete"] != nil || sc["turnComplete"] != nil), ended, !(translateTo.isEmpty && sawVoiceActivity) || (!speaking && !awaitingTranscript) { finished = true }
+            if (sc["generationComplete"] != nil || sc["turnComplete"] != nil), ended, flushingTranslate || !sawVoiceActivity { finished = true }
         }
     }
 
@@ -807,15 +928,27 @@ final class LiveSession {
         return result.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    /// Ends the audio stream and returns the full raw transcript (nil if the live connection failed).
+    /// True once every speech segment has its transcript and no later speech can still be on its way.
+    private func settledLocked(endedAt: Date) -> Bool {
+        guard ready, openSegments == 0 else { return false }
+        let quiet = Date().timeIntervalSince(max(endedAt, lastEventAt))
+        if speaking { return quiet >= 0.4 }   // transcript is in, ACTIVITY_END is late
+        // The last segment reaches the last sound we sent: nothing is missing
+        if sawVoiceActivity && segmentEndOffset + 0.35 >= lastVoiceOffset { return true }
+        return quiet >= (sawVoiceActivity ? 0.6 : 1.0)
+    }
+
+    /// Ends the audio stream and returns the full raw transcript. nil if the live connection failed or speech is
+    /// still untranscribed after the timeout (see `partial`): the caller then transcribes the local recording.
     func finish(preferOriginal: Bool = false) async -> String? {
         let flushTranslate = !translateTo.isEmpty && !preferOriginal
-        lock.lock(); ended = true; endedAt = Date()
+        lock.lock(); ended = true; flushingTranslate = flushTranslate
+        let endedAt = Date()
         if !flushTranslate && ready { endStreamLocked() }
         lock.unlock()
         let silence = Data(count: 3200)   // 100 ms of 16 kHz mono PCM16 silence to flush translate buffer
         let startedAt = Date()
-        for tick in 0..<300 {   // up to 6s, 20 ms poll
+        for tick in 0..<300 {   // up to 6s for translate, 20 ms poll
             lock.lock()
             var done = finished || failed
             if !done && flushTranslate {
@@ -826,8 +959,9 @@ final class LiveSession {
                     done = true
                 }
             }
-            if !done && !flushTranslate && translateTo.isEmpty && sawVoiceActivity && !speaking && !awaitingTranscript && !finals.isEmpty, let endedAt = endedAt, Date().timeIntervalSince(endedAt) >= 0.5 {
-                done = true
+            if !done && !flushTranslate {
+                // Give up 2 s after the last sign of progress, 5 s in total
+                done = settledLocked(endedAt: endedAt) || Date().timeIntervalSince(max(endedAt, lastEventAt)) >= 2 || Date().timeIntervalSince(endedAt) >= 5
             }
             if !done && flushTranslate && ready && tick % 5 == 0 { sendAudio(silence) }   // at most every 100 ms
             lock.unlock()
@@ -843,10 +977,13 @@ final class LiveSession {
             bad = text.isEmpty
         } else {
             text = Self.spaceJoined(finals + (interim.isEmpty ? [] : [interim]))
-            bad = failed && text.isEmpty
+            // A segment without a transcript, or clear local speech (0.3 s+) that produced no text at all
+            let incomplete = openSegments > 0 || (text.isEmpty && voicedBytes >= 9600)
+            bad = incomplete || failed || !ready
+            if bad { partial = text }
         }
         let t = task; task = nil
-        recordUsageLocked(transcript: bad ? "" : text, isTranslate: flushTranslate)
+        recordUsageLocked(transcript: bad ? partial : text, isTranslate: flushTranslate)
         lock.unlock()
         t?.cancel(with: .normalClosure, reason: nil)
         return bad ? nil : text
@@ -886,6 +1023,7 @@ final class LiveSession {
 
 struct AudioGain {
     static let targetRms: Float = 0.1           // -20 dBFS
+    static let voiceRms: Float = 0.03           // about -30 dBFS after gain: likely speech
     static let gateRms: Float = 0.00177828      // -55 dBFS noise gate
     static let minGain: Float = 1.0
     static let maxGain: Float = 10.0            // +20 dB max
@@ -980,12 +1118,46 @@ final class Recorder {
     private(set) var recording = false
     var onLevel: ((Float) -> Void)?
     var onChunk: ((Data) -> Void)?
+    /// Seconds the mic stays open after a dictation so the next one starts instantly. 0 closes it right away.
+    var warmSeconds: TimeInterval = 0
+    private static let preRollBytes = 9600      // 300 ms
+    private var armed = false                   // under lock: tap audio belongs to a dictation
+    private var preRoll = Data()                // under lock: last 300 ms heard while warm, in memory only
+    private var lastVoiceAt = Date.distantPast  // under lock
+    private var coolTimer: Timer?
+    private var configObserver: NSObjectProtocol?
     private let target = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 16000, channels: 1, interleaved: true)!
 
+    init() {
+        // Mic changed or unplugged while warm: the engine stops itself, so the next start must be a full one
+        configObserver = NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange, object: engine, queue: .main) { [weak self] _ in
+            guard let self, !self.recording else { return }
+            self.cool()
+        }
+    }
+    deinit { if let o = configObserver { NotificationCenter.default.removeObserver(o) } }
+
     func start() throws {
-        lock.lock(); pcm = Data(); lock.unlock()
+        let warm = coolTimer != nil && engine.isRunning
+        coolTimer?.invalidate(); coolTimer = nil
+        lock.lock()
+        pcm = Data()
+        if !warm { preRoll = Data() }
         gainMode = UserDefaults.standard.string(forKey: "micGain") ?? "auto"
         agc = AudioGain(gain: lastGain, speechLevel: AudioGain.targetRms / lastGain)
+        lastVoiceAt = .distantPast
+        armed = true
+        lock.unlock()
+        if !warm {
+            do { try startEngine() } catch {
+                lock.lock(); armed = false; lock.unlock()
+                throw error
+            }
+        }
+        recording = true
+    }
+
+    private func startEngine() throws {
         let input = engine.inputNode
         let fmt = input.outputFormat(forBus: 0)
         converter = AVAudioConverter(from: fmt, to: target)
@@ -1002,26 +1174,70 @@ final class Recorder {
                 supplied = true; status.pointee = .haveData; return buf
             }
             guard err == nil, let ch = out.int16ChannelData else { return }
-            let n = Int(out.frameLength)
-            let level = self.agc.process(ch[0], count: n, mode: self.gainMode)
+            var chunk = Data(bytes: ch[0], count: Int(out.frameLength) * 2)
+            self.lock.lock()
+            guard self.armed else {
+                self.preRoll.append(chunk)
+                self.preRoll = Data(self.preRoll.suffix(Self.preRollBytes))
+                self.lock.unlock()
+                return
+            }
+            if !self.preRoll.isEmpty { chunk = self.preRoll + chunk; self.preRoll = Data() }
+            let n = chunk.count / 2
+            var level: Float = 0, voiced = false
+            chunk.withUnsafeMutableBytes { raw in
+                guard let p = raw.bindMemory(to: Int16.self).baseAddress else { return }
+                level = self.agc.process(p, count: n, mode: self.gainMode)
+                voiced = AudioGain.rms(p, count: n) > AudioGain.voiceRms
+            }
+            if voiced { self.lastVoiceAt = Date() }
+            self.pcm.append(chunk)
+            self.lock.unlock()
             self.onLevel?(level)
-            let chunk = Data(bytes: ch[0], count: n * 2)
-            self.lock.lock(); self.pcm.append(chunk); self.lock.unlock()
             self.onChunk?(chunk)
         }
         engine.prepare()
         try engine.start()
-        recording = true
+    }
+
+    /// Seconds since the mic last picked up something as loud as speech.
+    var quietFor: TimeInterval {
+        lock.lock(); defer { lock.unlock() }
+        return Date().timeIntervalSince(lastVoiceAt)
     }
 
     /// Returns WAV data and duration in seconds.
     func stop() -> (wav: Data, seconds: Double) {
+        lock.lock()
+        armed = false; preRoll = Data()
+        let d = pcm; pcm = Data()
+        lastGain = agc.gain
+        lock.unlock()
+        recording = false
+        // A Bluetooth headset drops to call quality while its mic is open, so never keep that one warm
+        if warmSeconds > 0, engine.isRunning, !Self.inputIsBluetooth() {
+            coolTimer = Timer.scheduledTimer(withTimeInterval: warmSeconds, repeats: false) { [weak self] _ in self?.cool() }
+        } else {
+            cool()
+        }
+        return (Recorder.wav(pcm16: d), Double(d.count) / 2 / 16000)
+    }
+
+    private func cool() {
+        coolTimer?.invalidate(); coolTimer = nil
         engine.inputNode.removeTap(onBus: 0)
         engine.stop()
-        recording = false
-        lastGain = agc.gain
-        lock.lock(); let d = pcm; lock.unlock()
-        return (Recorder.wav(pcm16: d), Double(d.count) / 2 / 16000)
+        lock.lock(); preRoll = Data(); lock.unlock()
+    }
+
+    private static func inputIsBluetooth() -> Bool {
+        var dev = AudioDeviceID(0), size = UInt32(MemoryLayout<AudioDeviceID>.size)
+        var addr = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDefaultInputDevice, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+        guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &size, &dev) == noErr else { return false }
+        var transport = UInt32(0); size = UInt32(MemoryLayout<UInt32>.size)
+        addr.mSelector = kAudioDevicePropertyTransportType
+        guard AudioObjectGetPropertyData(dev, &addr, 0, nil, &size, &transport) == noErr else { return false }
+        return transport == kAudioDeviceTransportTypeBluetooth || transport == kAudioDeviceTransportTypeBluetoothLE
     }
 
     static func wav(pcm16: Data, rate: UInt32 = 16000) -> Data {
@@ -1842,7 +2058,9 @@ final class AppState: ObservableObject {
     struct Entry: Identifiable, Codable {
         let id = UUID()   // not saved
         let date: Date; let text: String; let model: String; let app: String?
-        enum CodingKeys: String, CodingKey { case date, text, model, app }
+        var raw: String? = nil        // live transcript before cleanup, to trace lost words
+        var ms: [String: Int]? = nil  // after key release: tail, live, cleanup, total
+        enum CodingKeys: String, CodingKey { case date, text, model, app, raw, ms }
     }
     @Published var keySource: String? = nil
     @Published var mic = false
@@ -1890,8 +2108,8 @@ final class AppState: ObservableObject {
         if a != ax { ax = a }
         UsageStore.loadSnapshot { snap in DispatchQueue.main.async { if snap != self.usage { self.usage = snap } } }
     }
-    func add(text: String, model: String, app: String? = nil) {
-        let e = Entry(date: Date(), text: text, model: model, app: app)
+    func add(text: String, model: String, app: String? = nil, raw: String? = nil, ms: [String: Int]? = nil) {
+        let e = Entry(date: Date(), text: text, model: model, app: app, raw: raw, ms: ms)
         history.insert(e, at: 0)
         if history.count > HistoryStore.cap { history.removeLast() }
         if saveHistory { HistoryStore.append(e) }
@@ -3285,7 +3503,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     var stopping = false
     var frontApp: String?
     var focus: FocusContext.Snapshot? = nil
-    var startedAt = Date()
+    var startedAt = Date(), releasedAt = Date()
     var live: LiveSession?
     var voiceGate: VoiceGate?
     var window: NSWindow?
@@ -3318,6 +3536,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         AppState.shared.$hotkey.sink { [weak self] hk in self?.hotkeyMenuItem.title = "Hold \(hk.short) to dictate" }.store(in: &cancellables)
 
         recorder.onLevel = { [weak self] l in self?.hud.level(l) }
+        recorder.warmSeconds = UserDefaults.standard.object(forKey: "micWarmSeconds") as? Double ?? 60
         if #available(macOS 14.0, *), Config.onlyMyVoice, SpeakerModel.isDownloaded {
             DispatchQueue.global(qos: .utility).async {
                 try? SpeakerModel.load()
@@ -3692,8 +3911,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         hud.processing()
         AppState.shared.phase = "Transcribing…"
         setIcon("mic")
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in
-            self?.finishRecording()
+        releasedAt = Date()
+        waitForTail()
+    }
+
+    /// Keeps recording 0.2 s after release, and up to 0.5 s while there is still speech.
+    private func waitForTail() {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in
+            guard let self else { return }
+            let t = Date().timeIntervalSince(self.releasedAt)
+            if t >= 0.5 || (t >= 0.2 && self.recorder.quietFor >= 0.2) { self.finishRecording() } else { self.waitForTail() }
         }
     }
 
@@ -3705,6 +3932,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let ctx = focus; focus = nil
         let ls = live; live = nil; recorder.onChunk = nil
         let gate = voiceGate; voiceGate = nil
+        let released = releasedAt, stoppedAt = Date()
         Task {
             defer { self.busy = false; DispatchQueue.main.async { AppState.shared.phase = "Ready" } }
             do {
@@ -3721,16 +3949,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 let targetLang = (ctx?.selected.isEmpty ?? true) ? Config.translateTo : ""
                 let translating = !targetLang.isEmpty
                 var text = "", model = "", edited = false
-                if let raw = await ls?.finish(preferOriginal: !translating) {
+                let liveRaw = await ls?.finish(preferOriginal: !translating)
+                let liveDone = Date()
+                if let raw = liveRaw {
                     (text, model, edited) = await Gemini.cleanup(raw: raw, appName: app, context: ctx, translateTo: translating ? targetLang : nil, alreadyTranslated: translating)
                     model = (translating ? "live-translate+" : "live+") + model
                 } else if translating {   // live translate failed: batch transcribe, then ask cleanup model to translate
                     let (raw, txModel, _) = try await Gemini.transcribe(wav: effectiveWav, appName: app, context: nil)
                     (text, model, edited) = await Gemini.cleanup(raw: raw, appName: app, context: ctx, translateTo: targetLang, alreadyTranslated: false)
                     model = txModel + "+" + model
-                } else {   // live connection failed: fall back to batch audio upload
-                    (text, model, edited) = try await Gemini.transcribe(wav: effectiveWav, appName: app, context: ctx)
+                } else {   // live connection failed or missed speech: fall back to batch audio upload
+                    do {
+                        (text, model, edited) = try await Gemini.transcribe(wav: effectiveWav, appName: app, context: ctx)
+                    } catch {
+                        guard let part = ls?.partial, !part.isEmpty else { throw error }
+                        (text, model, edited) = await Gemini.cleanup(raw: part, appName: app, context: ctx)
+                        model = "live-partial+" + model
+                    }
                 }
+                let ms = { (a: Date, b: Date) in Int(b.timeIntervalSince(a) * 1000) }
+                let timing = ["tail": ms(released, stoppedAt), "live": ms(stoppedAt, liveDone), "cleanup": ms(liveDone, Date()), "total": ms(released, Date())]
+                let heard = liveRaw ?? ls?.partial
                 let (fText, fModel, fEdited) = (text, model, edited)
                 await MainActor.run {
                     let (text, model, edited) = (fText, fModel, fEdited)
@@ -3738,7 +3977,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     let out = edited ? text : Gemini.spaced(text, before: ctx?.before)
                     Inserter.paste(out)
                     let shown = out.trimmingCharacters(in: .whitespacesAndNewlines)   // history/HUD never show the added space
-                    AppState.shared.add(text: shown, model: model, app: app)
+                    AppState.shared.add(text: shown, model: model, app: app, raw: heard, ms: timing)
                     self.lastMenuItem.title = "Last: " + String(shown.prefix(48))
                     self.lastMenuItem.representedObject = shown
                     self.hud.message(edited ? "Edited" : "Done", kind: .success)
@@ -3832,6 +4071,12 @@ if args.count >= 3, args[1] == "--transcribe" {
     exit(0)
 }
 
+if args.count >= 4, args[1] == "--guard" {
+    // DScribe --guard "raw transcript" "cleaned text"  (offline: checks the local text guards)
+    print("[\(TextGuard.restoreEdges(raw: args[2], cleaned: args[3]))] clean=\(TextGuard.isAlreadyClean(args[2], context: nil))")
+    exit(0)
+}
+
 if args.count >= 3, args[1] == "--live" {
     // DScribe --live file.wav [AppName]  (streams at ~real time, prints timings after "key release")
     let wavData = try! Data(contentsOf: URL(fileURLWithPath: args[2]))
@@ -3843,7 +4088,7 @@ if args.count >= 3, args[1] == "--live" {
         var i = pcm.startIndex
         while i < pcm.endIndex {
             let e = min(i + 3200, pcm.endIndex); ls.send(Data(pcm[i..<e])); i = e
-            try? await Task.sleep(nanoseconds: 20_000_000)
+            try? await Task.sleep(nanoseconds: 100_000_000)
         }
         let t0 = Date()
         let raw = await ls.finish()

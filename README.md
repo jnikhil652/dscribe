@@ -47,13 +47,16 @@ An open-source alternative to Wispr Flow. Free on the Gemini API free tier; the 
 |---|---|---|
 | Live speech-to-text while you hold the key | `gemini-4-live` (fallback: `gemini-3.5-transcribe-live`) | Streams audio over a WebSocket; falls back automatically if the live stream fails |
 | Live translation (when *Translate to* is set) | `gemini-4-live-translate` | Streams audio and translates directly; falls back to batch transcribe + cleanup translation |
-| Cleanup, Polish (`⌥1`–`⌥3`, `⌃⌥P`), and Edit mode | `gemini-3.1-flash-lite` ⚡ `gemini-3.5-flash-lite` (fallback: `gemini-3.8-flash` → `gemini-4-hydrogen`) | Text-only; races first and last model (hedge after 1.2 s or on primary failure, first wins, other cancelled); per-model timeouts (4s first for cleanup, 3s middle, 6s last) |
+| Cleanup, Polish (`⌥1`–`⌥3`, `⌃⌥P`), and Edit mode | `gemini-3.1-flash-lite` ⚡ `gemini-3.5-flash-lite` (fallback: `gemini-3.8-flash` → `gemini-4-hydrogen`) | Text-only; races first and last model (hedge after 0.6 s for cleanup, 1.2 s otherwise, or on primary failure; first wins, other cancelled); per-model timeouts (4s first for cleanup, 3s middle, 6s last) |
 | Short dictations (1–2 words) | none (skipped) | Saves ~1s; `DSCRIBE_SHORT_SKIP_WORDS` |
-| Fallback if the live connection fails | Same text model chain, audio upload | Batch mode; races first and last model; per-model timeouts (12s first, 8s middle, 30s last) |
+| Already clean transcripts (up to 40 words) | none (skipped) | No fillers, repeats, corrections, numbers, spoken punctuation, snippets or dictionary sound-alikes; `DSCRIBE_ALWAYS_CLEAN=1` turns this off |
+| Fallback if the live connection fails or misses speech | Same text model chain, audio upload | Batch mode; races first and last model; per-model timeouts (12s first, 8s middle, 30s last) |
 
 The cleanup step also receives the text around your cursor (and the selection in edit mode).
 
-Typical latency after releasing the key is ~1–3 s for short dictations and ~3–6 s for long dictations.
+**First and last words.** The mic stays open for 60 s after a dictation (the macOS mic indicator stays on), so the next one starts instantly and includes the 300 ms before the key press. That audio stays in memory and is dropped unless you dictate. Bluetooth mics are never kept open. Change it with `defaults write fun.buildverse.dscribe micWarmSeconds -float 0` (0 = off) and relaunch. After release, recording continues for 0.2 s, or up to 0.5 s while you are still speaking. Words that cleanup drops from the start or end are put back unless they are fillers, repeats or corrections.
+
+**Finding lost words.** Each line in `~/.dscribe/history.jsonl` also has `raw` (the live transcript before cleanup) and `ms` (time after key release: `tail`, `live`, `cleanup`, `total`).
 
 ### Architecture
 
@@ -67,7 +70,7 @@ hotkey down (Right ⌥ by default, or PadKey's ⌥ key from a phone)
   → FocusContext: text around the cursor and the selection, read through Accessibility
 hotkey up
   → live transcript → Gemini.cleanup (gemini-3.1-flash-lite ⚡ gemini-3.5-flash-lite race, cursor context, style, dictionary, snippets)
-     (live failed: batch upload of the same, gated, audio)
+     (already clean: pasted as is; live failed or missed speech: batch upload of the same, gated, audio)
   → Inserter: paste into the frontmost app, then restore the clipboard
   → HistoryStore (history.jsonl) · UsageStore (usage.jsonl, tokens and paid-tier cost) · Flow Bar "Done" / "Edited"
 ```
@@ -95,9 +98,9 @@ hotkey up
 
 ### Models & overrides
 
-Cleanup and Polish race the first model (`gemini-3.1-flash-lite`) against the last (`gemini-3.5-flash-lite`): the hedge starts after 1.2 s (or immediately if the primary fails), the first answer wins, and the other is cancelled. `gemini-3.8-flash` → `gemini-4-hydrogen` are tried in order only as a last resort if both fail. Requests use `thinkingBudget: 0` for `gemini-3.1-*` and `gemini-2.5-*`, `low` thinking for `gemini-4-*` and `gemini-3.8-*`, and `minimal` for smaller flash models (retrying without `thinkingConfig` if a model rejects the thinking level or budget).
+Cleanup and Polish race the first model (`gemini-3.1-flash-lite`) against the last (`gemini-3.5-flash-lite`): the hedge starts after 0.6 s for cleanup and 1.2 s for Polish and audio upload (or immediately if the primary fails), the first answer wins, and the other is cancelled. `gemini-3.8-flash` → `gemini-4-hydrogen` are tried in order only as a last resort if both fail. Requests use `thinkingBudget: 0` for `gemini-3.1-*` and `gemini-2.5-*`, `low` thinking for `gemini-4-*` and `gemini-3.8-*`, and `minimal` for smaller flash models (retrying without `thinkingConfig` if a model rejects the thinking level or budget).
 
-`DSCRIBE_HEDGE_MS` overrides the hedge delay in milliseconds (default `1200` = 1.2 s; `0` disables racing and tries models sequentially). To override the text model chain, put model names in `~/.dscribe/models` (one per line or comma-separated) or set `DSCRIBE_MODELS` (comma-separated). `DSCRIBE_LIVE_MODEL` and `DSCRIBE_TRANSLATE_MODEL` override the live streaming and live translation models.
+`DSCRIBE_HEDGE_MS` overrides the hedge delay in milliseconds (for all requests; `0` disables racing and tries models sequentially). To override the text model chain, put model names in `~/.dscribe/models` (one per line or comma-separated) or set `DSCRIBE_MODELS` (comma-separated). `DSCRIBE_LIVE_MODEL` and `DSCRIBE_TRANSLATE_MODEL` override the live streaming and live translation models.
 
 ## Privacy
 
@@ -116,6 +119,7 @@ Requires Xcode command-line tools (Swift 5.9+). Headless pipeline test (no mic n
 ```sh
 DScribe.app/Contents/MacOS/DScribe --live sample.wav [AppName]   # 16 kHz mono PCM16 WAV
 DSCRIBE_CONTEXT_SELECTED="hey can u send it" DScribe.app/Contents/MacOS/DScribe --live sample.wav Slack   # fake a selection (edit mode)
+DScribe.app/Contents/MacOS/DScribe --guard "Zebra, please call" "Please call"   # offline: first/last word guard
 DScribe.app/Contents/MacOS/DScribe --voice-score enroll.wav test.wav [blockSeconds=1.0]   # score speaker similarity per block
 ```
 
