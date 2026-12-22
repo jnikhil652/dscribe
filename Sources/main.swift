@@ -2331,9 +2331,9 @@ struct MainView: View {
                             ForEach(Hotkey.allCases) { Text($0.label).tag($0) }
                         }.pickerStyle(.menu)
                         Toggle("Hands-free: double-tap to start, tap again to stop", isOn: $st.handsFreeEnabled).font(.system(size: 12))
+                        Text("Hold it, speak, release. Right-side keys avoid clashing with shortcuts.").font(.system(size: 11)).foregroundColor(.secondary)
                         Toggle("Command mode: hold \(st.hotkey.short) + \(st.hotkey.commandModifier.symbol) and say what to do", isOn: $st.commandModeEnabled).font(.system(size: 12))
                         Text("\u{201C}Make this shorter\u{201D} changes the selected text. With nothing selected, \u{201C}write a thank-you note\u{201D} types at the cursor.").font(.system(size: 11)).foregroundColor(.secondary)
-                        Text("Hold it, speak, release. Right-side keys avoid clashing with shortcuts.").font(.system(size: 11)).foregroundColor(.secondary)
                         Divider().padding(.vertical, 2)
                         Picker("Translate to", selection: $st.translateTo) {
                             ForEach(Config.translateLanguages, id: \.code) { Text($0.name).tag($0.code) }
