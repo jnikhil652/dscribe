@@ -31,7 +31,7 @@ An open-source alternative to Wispr Flow. Free on the Gemini API free tier; the 
 ## Install
 
 1. [Download DScribe.dmg](https://github.com/jnikhil652/dscribe/releases/latest/download/DScribe.dmg), open it, drag **DScribe** to **Applications**.
-2. DScribe is not notarized (that needs a paid Apple Developer account), so macOS blocks the first launch with *"Apple could not verify DScribe is free of malware"*. Click **Done**, then open **System Settings → Privacy & Security**, scroll down to *"DScribe was blocked"* and click **Open Anyway**. (On macOS 14 and earlier, right-click → Open also works.) Or from a terminal: `xattr -dr com.apple.quarantine /Applications/DScribe.app`
+2. Open DScribe. It is signed with an Apple Developer ID and notarized by Apple, so it opens without a security block.
 3. Grant **Microphone** and **Accessibility** when prompted (Accessibility lets DScribe see the hotkey and paste text).
 4. Add your Gemini API key (free at [aistudio.google.com/apikey](https://aistudio.google.com/apikey)) to `~/.zshenv`:
 
@@ -127,7 +127,7 @@ Releases are built by GitHub Actions: push a tag like `v1.0.0` and `DScribe.dmg`
 
 Updater test (no UI): `DScribe.app/Contents/MacOS/DScribe --check-update [--install]`. Build with `VERSION=1.0.0 ./build.sh` to simulate an old version; `DSCRIBE_UPDATE_FEED` points it at another release JSON.
 
-**Release signing.** Ad-hoc signed builds are identified by their exact binary hash, so macOS drops the Accessibility/Microphone grants after every update. Sign releases with a stable self-signed identity instead: run `scripts/make-signing-cert.sh` once and add the two secrets it prints (`SIGNING_CERT_P12`, `SIGNING_CERT_PASSWORD`); the release workflow uses them when present. Locally: `SIGN_IDENTITY="DScribe Self-Signed" ./build.sh`.
+**Release signing.** Since v1.7.1, releases are signed with a Developer ID certificate, use the hardened runtime and are notarized (secrets `DEVELOPER_ID_P12`, `DEVELOPER_ID_PASSWORD`, `NOTARY_KEY_P8`, `NOTARY_KEY_ID`, `NOTARY_ISSUER_ID`). Without those secrets the workflow falls back to a self-signed identity from `scripts/make-signing-cert.sh` (`SIGNING_CERT_P12`, `SIGNING_CERT_PASSWORD`). macOS ties the Microphone and Accessibility grants to the signing certificate, so updating from v1.7.0 or older asks for them once more.
 
 **Stale Accessibility grants.** A grant made for a differently-signed build (any ad-hoc release up to v1.3.0) keeps its toggle ON in System Settings but no longer matches the app, so macOS keeps asking. On launch, if Accessibility is not trusted, DScribe runs `tccutil reset Accessibility fun.buildverse.dscribe` to clear its own stale entry before prompting, then relaunches itself as soon as the grant lands (global key monitors added before the grant don't receive events). Manual fix: `tccutil reset Accessibility fun.buildverse.dscribe`, reopen DScribe, allow it once.
 
@@ -135,7 +135,6 @@ Updater test (no UI): `DScribe.app/Contents/MacOS/DScribe --check-update [--inst
 
 - Spoken punctuation commands ("comma", "new paragraph") are unreliable because the live model drops them.
 - Edit mode needs a selection; voice undo ("scratch that") and custom style instructions are planned.
-- Unsigned, un-notarized build; first launch needs *Open Anyway* in Privacy & Security (see Install). You can also build from source, which avoids the warning.
 - Not affiliated with Wispr.
 
 ## License
