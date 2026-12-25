@@ -794,7 +794,7 @@ enum TextGuard {
     /// Looser than `soundsPresent`: used on words a person or the review already paired up.
     static func soundsAlike(_ a: String, _ b: String) -> Bool {
         let x = soundKey(a), y = soundKey(b)
-        return distance(x, y) <= max(1, min(x.count, y.count) / 4)
+        return distance(x, y) <= max(1, min(x.count, y.count) / 3)
     }
 
     private static func soundKey(_ s: String) -> [Character] {
@@ -2090,7 +2090,16 @@ enum Learner {
     /// Names the person changed by hand in `field` after `pasted` was typed into it.
     static func fixes(pasted: String, field: String) -> [Learned.Fix] {
         let p = words(pasted), f = words(field)
-        return replacements(p.map { $0.text }, f.map { $0.text }).compactMap { r in
+        return replacements(p.map { $0.text }, f.map { $0.text }).compactMap { change in
+            var r = change
+            // Take in the rest of a name: "Chinese" -> "Shiny" next to "Secrets" is about "Shiny Secrets"
+            let isName = { (w: String) in w.first?.isUppercase == true }
+            if isName(f[r.to.lowerBound].text) {
+                while r.to.count < 3, r.from.count < 3, r.to.upperBound < f.count, r.from.upperBound < p.count, !f[r.to.upperBound - 1].endsSentence,
+                      isName(f[r.to.upperBound].text), f[r.to.upperBound].text == p[r.from.upperBound].text {
+                    r = (r.from.lowerBound..<r.from.upperBound + 1, r.to.lowerBound..<r.to.upperBound + 1)
+                }
+            }
             let heard = p[r.from].map { $0.text }.joined(separator: " "), meant = f[r.to].map { $0.text }.joined(separator: " ")
             // At the start of a sentence a capital says nothing about the word being a name
             let starts = r.to.lowerBound == 0 || f[r.to.lowerBound - 1].endsSentence
@@ -2107,8 +2116,17 @@ enum Learner {
         let la = a.lowercased(), lb = b.lowercased()
         if la == lb { return heard != meant && (innerCapital || inDictionary || heard.contains(" ") != meant.contains(" ")) }
         if [la.hasPrefix(lb), lb.hasPrefix(la), la.hasSuffix(lb), lb.hasSuffix(la)].contains(true) { return false }
-        let name = innerCapital || inDictionary || (meant.first?.isUppercase == true && !startsSentence)
+        var name = innerCapital || inDictionary
+        if !name, meant.first?.isUppercase == true, !startsSentence {
+            // Two ordinary words ("Monday" to "Sunday", "John" to "Joan") are a change of mind, not a mis-hearing
+            name = heard.contains(" ") || meant.contains(" ") || !(isOrdinary(heard) && isOrdinary(meant))
+        }
         return name && TextGuard.soundsAlike(heard, meant)
+    }
+
+    private static func isOrdinary(_ word: String) -> Bool {
+        let check = { NSSpellChecker.shared.checkSpelling(of: word, startingAt: 0, language: "en", wrap: false, inSpellDocumentWithTag: 0, wordCount: nil).location == NSNotFound }
+        return Thread.isMainThread ? check() : DispatchQueue.main.sync(execute: check)
     }
 
     private static func words(_ s: String) -> [(text: String, endsSentence: Bool)] {
@@ -4633,6 +4651,8 @@ if args.count >= 2, args[1] == "--learn-test" {
         ("I will ask Pria to send it.", "Hi team. I will ask Priya to send it. Thanks", ["pria → Priya"]),
         ("Push it to Git Hub today please.", "Push it to GitHub today please.", ["git hub → GitHub"]),
         ("The new site is Chinese Secrets", "The new site is Shiny Secrets", ["chinese secrets → Shiny Secrets"]),
+        ("I run Chinese secrets as a business.", "I run Shinysecrets as a business.", ["chinese secrets → Shinysecrets"]),
+        ("Let us meet on Monday at noon.", "Let us meet on Sunday at noon.", []),                // change of mind
         ("Please open describe and check it.", "Please open describe and check it.", []),        // unchanged
         ("Please send the report today.", "Please share the document today.", []),              // reworded
         ("Please open describe and check it.", "Please open dScr and check it.", []),            // half typed
@@ -4656,7 +4676,6 @@ if args.count >= 2, args[1] == "--learn-test" {
 
 if args.count >= 2, args[1] == "--learn" {
     // DScribe --learn  (reviews the saved history and prints what it would learn; saves nothing)
-    let sem = DispatchSemaphore(value: 0)
     Task {
         switch await Learner.propose(from: HistoryStore.load(), known: Learner.load()) {
         case .success(let l):
@@ -4665,9 +4684,9 @@ if args.count >= 2, args[1] == "--learn" {
             if l.isEmpty { print("nothing") }
         case .failure(let e): print("ERROR: \(e)"); exit(1)
         }
-        sem.signal()
+        exit(0)
     }
-    sem.wait(); exit(0)
+    RunLoop.main.run()   // the main thread stays free: the review checks spelling on it
 }
 
 if args.count >= 3, args[1] == "--clean" {
