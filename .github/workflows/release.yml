@@ -48,6 +48,8 @@ jobs:
           echo "KEYCHAIN=$KC" >> "$GITHUB_ENV"
       - name: Build DMG
         run: VERSION="${GITHUB_REF_NAME#v}" ./make-dmg.sh
+      - name: Test
+        run: DScribe.app/Contents/MacOS/DScribe --learn-test
       - name: Notarize and staple
         # Optional: App Store Connect API key: NOTARY_KEY_P8 (file contents), NOTARY_KEY_ID, NOTARY_ISSUER_ID.
         env:
