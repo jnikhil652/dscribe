@@ -5,8 +5,19 @@ cd "$(dirname "$0")"
 VERSION="${VERSION:-1.0.0}"
 APP=DScribe.app
 rm -rf "$APP"; mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+# TinyASR (offline mode), pinned. Needs Rust: https://rustup.rs
+TINYASR_COMMIT=82df8aaa266baacd80f54f80459028dd24e55b31
+if [ "$(git -C .tinyasr rev-parse HEAD 2>/dev/null)" != "$TINYASR_COMMIT" ]; then
+  rm -rf .tinyasr; git init -q .tinyasr
+  git -C .tinyasr fetch -q --depth 1 https://github.com/dkaraush/tinyasr "$TINYASR_COMMIT"
+  git -C .tinyasr checkout -q FETCH_HEAD
+fi
+rustup target add aarch64-apple-darwin x86_64-apple-darwin
 for arch in arm64 x86_64; do
-  swiftc -O -target ${arch}-apple-macos13.0 -o ".build-$arch" Sources/main.swift 2>&1 | grep -E "error" || true
+  rust=${arch/arm64/aarch64}-apple-darwin
+  (cd .tinyasr && MACOSX_DEPLOYMENT_TARGET=13.0 cargo build -q --release --features c-api --target "$rust")
+  swiftc -O -target ${arch}-apple-macos13.0 -import-objc-header Sources/Bridge.h -Xcc -I.tinyasr/include \
+    -o ".build-$arch" Sources/main.swift ".tinyasr/target/$rust/release/libtinyasr.a" 2>&1 | grep -E "error|ld:|Undefined" || true
 done
 lipo -create .build-arm64 .build-x86_64 -output "$APP/Contents/MacOS/DScribe"
 rm -f .build-arm64 .build-x86_64

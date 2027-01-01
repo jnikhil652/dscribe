@@ -4,3 +4,4 @@ DScribe.dmg
 .DS_Store
 *.wav
 *.aiff
+.tinyasr/

@@ -5,6 +5,7 @@ import AVFoundation
 import ApplicationServices
 import CoreML
 import Accelerate
+import Network
 
 // MARK: - Config
 
@@ -687,6 +688,20 @@ enum Gemini {
             }
         }
         return .failure(Failure(description: lastErr))
+    }
+
+    /// Runs `work`, but gives up after `seconds` (0: no limit).
+    static func within<T>(_ seconds: Double, _ work: @escaping () async throws -> T) async throws -> T {
+        guard seconds > 0 else { return try await work() }
+        return try await withThrowingTaskGroup(of: T.self) { group in
+            group.addTask { try await work() }
+            group.addTask {
+                try await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
+                throw Failure(description: "Gemini took over \(Int(seconds)) s")
+            }
+            defer { group.cancelAll() }
+            return try await group.next()!
+        }
     }
 
     static func transcribe(wav: Data, appName: String?, context: FocusContext.Snapshot? = nil) async throws -> (text: String, model: String, edited: Bool) {
@@ -1991,6 +2006,179 @@ enum HistoryStore {
     }
 }
 
+// MARK: - Offline transcription (TinyASR)
+
+/// Speech to text on this Mac with Telegram's TinyASR: always in offline mode, and as the stand-in when there is no internet or Gemini fails.
+/// The model loads when a recording starts and is dropped 2 minutes after the last use. The network monitor is event-driven.
+final class Offline: ObservableObject {
+    static let shared = Offline()
+    enum State: Equatable { case missing, downloading, ready, failed(String) }
+    enum Route { case gemini, offline, unavailable }
+    @Published private(set) var state = State.missing
+
+    static let languages: [(code: String, name: String)] = [("en", "English"), ("hi", "Hindi + English"), ("mr", "Marathi + English")]
+    static let dir = Config.dir + "/models/tinyasr-688bb32"
+    private static let baseURL = "https://huggingface.co/TelegramMessenger/TinyASR/resolve/688bb321efd4609a4ff1378647faba0a6ce4e48e/models/"
+    /// SHA-256 of each .gz as published
+    private static let checksums = [
+        "en-ru-uk.tzf": "5215d4e6c90b9c119f1267862d83833ba5b6ea9c28c5df4ebefe4265e26f2f53",
+        "hi-mr-ur.tzf": "e3e961db0dfb0fc7508b70015280a1e7aae97d5a458840ca08b7d475e59a94ed",
+        "silero_vad.onnx": "4f4fd094f7d05a852d037c5c190c91fd2c0b87047f4f788da63ad7322e7fbc13",
+    ]
+    private static func pack(_ lang: String) -> String { lang == "en" ? "en-ru-uk.tzf" : "hi-mr-ur.tzf" }
+    static func isDownloaded(_ lang: String) -> Bool { [pack(lang), "silero_vad.onnx"].allSatisfy { FileManager.default.fileExists(atPath: dir + "/" + $0) } }
+
+    private let monitor = NWPathMonitor()
+    private(set) var online = true
+
+    /// Where a dictation goes. Offline mode never falls through to Gemini, even when the model is missing.
+    static func route(mode: Bool, fallback: Bool, online: Bool, hasKey: Bool, hasModel: Bool) -> Route {
+        if mode { return hasModel ? .offline : .unavailable }
+        if online && hasKey { return .gemini }
+        if fallback && hasModel { return .offline }
+        return online ? .gemini : .unavailable
+    }
+    /// Main thread.
+    var route: Route {
+        let st = AppState.shared
+        return Self.route(mode: st.offlineMode, fallback: st.offlineFallback, online: online, hasKey: Config.apiKey != nil, hasModel: Self.isDownloaded(st.offlineLanguage))
+    }
+    var canRescue: Bool { AppState.shared.offlineFallback && Self.isDownloaded(AppState.shared.offlineLanguage) }
+
+    func start() {
+        check()
+        monitor.pathUpdateHandler = { [weak self] path in
+            guard let self else { return }
+            self.online = path.status == .satisfied
+            // Not over a phone hotspot or in Low Data Mode: the button in Settings still works there
+            if self.online, !path.isExpensive, !path.isConstrained { self.downloadIfWanted() }
+        }
+        monitor.start(queue: .main)
+    }
+
+    /// Main thread. Called when the settings change too.
+    func check() {
+        guard state != .downloading else { return }
+        let now: State = Self.isDownloaded(AppState.shared.offlineLanguage) ? .ready : .missing
+        if now != state { state = now }
+    }
+    func downloadIfWanted() {
+        check()
+        if state == .missing, AppState.shared.offlineMode || AppState.shared.offlineFallback { download() }
+    }
+    func download() {
+        guard state != .downloading else { return }
+        state = .downloading
+        let lang = AppState.shared.offlineLanguage
+        Task {
+            var problem: String?
+            do { try await Self.fetch(lang) } catch { problem = (error as? Gemini.Failure)?.description ?? error.localizedDescription }
+            let result = problem
+            await MainActor.run {
+                if let result { self.state = .failed(result) } else { self.state = .missing; self.downloadIfWanted() }   // the language may have changed meanwhile
+            }
+        }
+    }
+
+    static func fetch(_ lang: String) async throws {
+        let fm = FileManager.default
+        try fm.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        for name in [pack(lang), "silero_vad.onnx"] where !fm.fileExists(atPath: dir + "/" + name) {
+            let (tmp, resp) = try await URLSession.shared.download(from: URL(string: baseURL + name + ".gz")!)
+            let gz = dir + "/" + UUID().uuidString + ".gz", plain = String(gz.dropLast(3))
+            defer { try? fm.removeItem(atPath: gz); try? fm.removeItem(atPath: plain) }
+            try fm.moveItem(at: tmp, to: URL(fileURLWithPath: gz))
+            guard (resp as? HTTPURLResponse)?.statusCode == 200 else { throw Gemini.Failure(description: "Model download failed") }
+            guard try Updater.run("/usr/bin/shasum", ["-a", "256", gz]).hasPrefix(checksums[name]!) else { throw Gemini.Failure(description: "Model checksum mismatch") }
+            try Updater.run("/usr/bin/gunzip", [gz])
+            if !fm.fileExists(atPath: dir + "/" + name) { try fm.moveItem(atPath: plain, toPath: dir + "/" + name) }
+        }
+    }
+
+    // MARK: Running it
+
+    private static let queue = DispatchQueue(label: "dscribe.offline", qos: .userInitiated)
+    private static var loaded: (pack: String, model: OpaquePointer)?   // queue only
+    private static var unload: DispatchWorkItem?                       // queue only
+
+    private static func model(_ lang: String) throws -> OpaquePointer {
+        unload?.cancel()
+        let drop = DispatchWorkItem { if let l = loaded { tinyasr_free(l.model); loaded = nil } }
+        unload = drop
+        queue.asyncAfter(deadline: .now() + 120, execute: drop)
+        if let l = loaded, l.pack == pack(lang) { return l.model }
+        if let l = loaded { tinyasr_free(l.model); loaded = nil }
+        var err = [CChar](repeating: 0, count: 512)
+        guard let m = tinyasr_load_file(dir + "/" + pack(lang), dir + "/silero_vad.onnx", &err, err.count) else { throw Gemini.Failure(description: "Offline model: " + String(cString: err)) }
+        var cores: Int32 = 0, size = MemoryLayout<Int32>.size
+        if sysctlbyname("hw.perflevel0.physicalcpu", &cores, &size, nil, 0) != 0 { cores = 2 }
+        tinyasr_set_threads(m, UInt32(max(1, min(4, cores))))
+        loaded = (pack(lang), m)
+        return m
+    }
+    /// Loads the model while the person is still speaking.
+    static func warmUp(_ lang: String) { queue.async { _ = try? model(lang) } }
+
+    private struct Word: Decodable { let text: String; let join: Bool? }
+
+    static func transcribe(wav: Data, lang: String) async throws -> String {
+        try await withCheckedThrowingContinuation { done in queue.async { done.resume(with: Result { try run(wav: wav, lang: lang) }) } }
+    }
+    private static func run(wav: Data, lang: String) throws -> String {
+        let pcm = SpeakerModel.floats(wavOrPCM: wav), m = try model(lang)
+        var err = [CChar](repeating: 0, count: 512)
+        guard let f = tinyasr_file_new(m, lang, 0, &err, err.count) else { throw Gemini.Failure(description: "Offline model: " + String(cString: err)) }
+        defer { tinyasr_file_free(f) }
+        let hints = Words.load().hints
+        if !hints.isEmpty { tinyasr_file_set_context(f, hints.joined(separator: ", "), nil, nil, 0) }
+        var text = ""
+        func drain() {
+            while let p = tinyasr_file_next(f) {
+                for w in (try? JSONDecoder().decode([Word].self, from: Data(String(cString: p).utf8))) ?? [] { text += (text.isEmpty || w.join == true ? "" : " ") + w.text }
+            }
+        }
+        pcm.withUnsafeBufferPointer { b in
+            for i in stride(from: 0, to: b.count, by: 80_000) { tinyasr_file_push(f, b.baseAddress! + i, min(80_000, b.count - i)); drain() }
+        }
+        tinyasr_file_finish(f); drain()
+        return text
+    }
+
+    // MARK: Names and spelling, without a cleanup model
+
+    /// What TinyASR is told to listen for, and corrections that are safe to make without asking a model.
+    struct Words: Decodable {
+        struct Fix: Decodable { let heard: String, meant: String }
+        var hints: [String] = [], fixes: [Fix] = []
+        /// The dictionary and learned names, plus ~/.dscribe/offline-words.json when a script keeps one.
+        static func load() -> Words {
+            var w = FileManager.default.contents(atPath: Config.dir + "/offline-words.json").flatMap { try? JSONDecoder().decode(Words.self, from: $0) } ?? Words()
+            var seen = Set<String>()
+            w.hints = Array((Config.dictionary.filter { !$0.hasPrefix("#") } + Learner.active.fixes.map { $0.meant } + w.hints).filter { seen.insert($0.lowercased()).inserted }.prefix(80))
+            return w
+        }
+    }
+
+    static func tidy(_ raw: String, words: Words = .load(), snippets: [Snippet] = Config.snippets) -> String {
+        var t = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let spoken = Gemini.normalize(t)
+        if !spoken.isEmpty, let sn = snippets.first(where: { Gemini.normalize($0.trigger) == spoken }) { return sn.expansion }
+        // TinyASR ends with "..." when it thinks the speaker would go on
+        if t.hasSuffix("...") { t = String(t.dropLast(3)) + "." }
+        func swap(_ pattern: String, _ with: String) {
+            t = t.replacingOccurrences(of: "(?<![\\p{L}\\p{M}\\p{N}])" + pattern + "(?![\\p{L}\\p{M}\\p{N}])", with: NSRegularExpression.escapedTemplate(for: with), options: [.regularExpression, .caseInsensitive])
+        }
+        for f in words.fixes.sorted(by: { $0.heard.count > $1.heard.count }) where !f.heard.isEmpty {
+            swap(f.heard.split(separator: " ").map { NSRegularExpression.escapedPattern(for: String($0)) }.joined(separator: "[\\s,]+"), f.meant)
+        }
+        // "tiny ASR" -> "TinyASR": same letters, the person's own spelling
+        for term in words.hints where term.count >= 4 && term.allSatisfy({ $0.isLetter || $0.isNumber }) {
+            swap(term.map { NSRegularExpression.escapedPattern(for: String($0)) }.joined(separator: "[\\s-]?"), term)
+        }
+        return t
+    }
+}
+
 // MARK: - After-dictation script
 
 /// If the person put an executable at ~/.dscribe/after-dictation, runs it after each dictation with two files: the audio (16 kHz WAV)
@@ -2214,7 +2402,7 @@ enum Learner {
 
     /// Reviews the history once `reviewEvery` new dictations have come in. Called after a dictation, never on a timer.
     @MainActor static func reviewIfDue() {
-        guard enabled, !reviewing, Date() > retryAfter else { return }
+        guard enabled, !AppState.shared.offlineMode, !reviewing, Date() > retryAfter else { return }
         let since = load().reviewedThrough ?? .distantPast
         guard AppState.shared.history.prefix(200).filter({ $0.date > since && isDictation($0) }).count >= reviewEvery else { return }
         Task { await review() }
@@ -2223,6 +2411,7 @@ enum Learner {
     /// Returns an error message, or nil when the review worked.
     @MainActor @discardableResult static func review() async -> String? {
         guard !reviewing else { return nil }
+        guard !AppState.shared.offlineMode else { return "Reviews need Gemini: turn off offline mode" }
         reviewing = true
         defer { reviewing = false }
         let entries = AppState.shared.history, started = Date()
@@ -2572,6 +2761,10 @@ final class AppState: ObservableObject {
     @Published var commandModeEnabled: Bool = UserDefaults.standard.object(forKey: "commandMode") as? Bool ?? true { didSet { UserDefaults.standard.set(commandModeEnabled, forKey: "commandMode") } }
     @Published var learning: Bool = UserDefaults.standard.bool(forKey: "learning") { didSet { UserDefaults.standard.set(learning, forKey: "learning") } }
     @Published var learned: Learned = Learner.load()
+    /// Nothing that is said or typed goes to Gemini while this is on.
+    @Published var offlineMode: Bool = UserDefaults.standard.bool(forKey: "offlineMode") { didSet { UserDefaults.standard.set(offlineMode, forKey: "offlineMode"); Offline.shared.downloadIfWanted() } }
+    @Published var offlineFallback: Bool = UserDefaults.standard.object(forKey: "offlineFallback") as? Bool ?? true { didSet { UserDefaults.standard.set(offlineFallback, forKey: "offlineFallback"); Offline.shared.downloadIfWanted() } }
+    @Published var offlineLanguage: String = UserDefaults.standard.string(forKey: "offlineLanguage") ?? "en" { didSet { UserDefaults.standard.set(offlineLanguage, forKey: "offlineLanguage"); Offline.shared.downloadIfWanted() } }
     @Published var translateTo: String = UserDefaults.standard.string(forKey: "translateTo") ?? "" { didSet { UserDefaults.standard.set(translateTo, forKey: "translateTo") } }
     @Published var style: DictationStyle = DictationStyle(rawValue: UserDefaults.standard.string(forKey: "style") ?? "") ?? .clean { didSet { UserDefaults.standard.set(style.rawValue, forKey: "style") } }
     @Published var micGain: String = UserDefaults.standard.string(forKey: "micGain") ?? "auto" { didSet { UserDefaults.standard.set(micGain, forKey: "micGain") } }
@@ -2619,7 +2812,7 @@ final class AppState: ObservableObject {
     func clearHistory() { history = []; HistoryStore.clear() }
     func resetUsage() { UsageStore.reset(); usage = .empty }
     func resetPolishPresets() { polishPresets = PolishPreset.defaults }
-    var ready: Bool { keySource != nil && mic && ax }
+    var ready: Bool { (keySource != nil || offlineMode) && mic && ax }
 }
 
 struct StatusRow: View {
@@ -2722,7 +2915,7 @@ struct MainView: View {
                     }.padding(6)
                 }
 
-                Group { OnlyMyVoiceBox(); LearningBox() }   // grouped: a stack takes at most 10 views on older Swift
+                Group { OfflineBox(); OnlyMyVoiceBox(); LearningBox() }   // grouped: a stack takes at most 10 views on older Swift
 
                 GroupBox(label: Text("Polish").font(.system(size: 12, weight: .semibold))) {
                     VStack(alignment: .leading, spacing: 10) {
@@ -3483,6 +3676,36 @@ struct OnlyMyVoiceBox: View {
     }
 }
 
+struct OfflineBox: View {
+    @ObservedObject var st = AppState.shared
+    @ObservedObject var offline = Offline.shared
+
+    var body: some View {
+        GroupBox(label: Text("Offline").font(.system(size: 12, weight: .semibold))) {
+            VStack(alignment: .leading, spacing: 8) {
+                Toggle("Offline mode: transcribe on this Mac", isOn: $st.offlineMode).font(.system(size: 12))
+                Text("Nothing you say or type goes to Gemini. Uses Telegram's TinyASR. Names may need fixing more often, and AI cleanup, command mode, Polish and translation are off.")
+                    .font(.system(size: 11)).foregroundColor(.secondary)
+                Toggle("Use it automatically when there is no internet or Gemini fails", isOn: $st.offlineFallback).font(.system(size: 12))
+                if st.offlineMode || st.offlineFallback {
+                    Picker("Offline language", selection: $st.offlineLanguage) {
+                        ForEach(Offline.languages, id: \.code) { Text($0.name).tag($0.code) }
+                    }.pickerStyle(.menu)
+                    HStack {
+                        switch offline.state {
+                        case .ready: Text("Model ready on this Mac.")
+                        case .downloading: Text("Downloading the model (about 35 MB)…")
+                        case .missing: Text("Model not downloaded yet (about 35 MB).")
+                        case .failed(let why): Text("Download failed: \(why)")
+                        }
+                        if offline.state != .ready && offline.state != .downloading { Button("Download") { offline.download() } }
+                    }.font(.system(size: 11)).foregroundColor(.secondary)
+                }
+            }.padding(6).frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+}
+
 struct LearningBox: View {
     @ObservedObject var st = AppState.shared
     @State private var message = ""
@@ -4054,6 +4277,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     var startedAt = Date(), releasedAt = Date()
     var live: LiveSession?
     var voiceGate: VoiceGate?
+    var offline = false       // this recording goes to TinyASR
+    var offlineMenuItem: NSMenuItem!
     var editWatch: EditWatch?
     var window: NSWindow?
     var windowCloseObserver: NSObjectProtocol?
@@ -4074,6 +4299,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         lastMenuItem = NSMenuItem(title: "Last: —", action: #selector(copyLast), keyEquivalent: ""); lastMenuItem.target = self
         m.addItem(lastMenuItem)
         m.addItem(.separator())
+        offlineMenuItem = NSMenuItem(title: "Offline Mode", action: #selector(toggleOffline), keyEquivalent: ""); offlineMenuItem.target = self
+        m.addItem(offlineMenuItem)
         m.addItem(withTitle: "Edit Dictionary…", action: #selector(editDict), keyEquivalent: "").target = self
         m.addItem(withTitle: "Open Privacy Settings…", action: #selector(openPrivacy), keyEquivalent: "").target = self
         updateMenuItem = NSMenuItem(title: "Check for Updates…", action: #selector(updateAction), keyEquivalent: ""); updateMenuItem.target = self
@@ -4083,6 +4310,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         item.menu = m
         // Keep the menu hint in sync with the picker (sink fires immediately with the current value).
         AppState.shared.$hotkey.sink { [weak self] hk in self?.hotkeyMenuItem.title = "Hold \(hk.short) to dictate" }.store(in: &cancellables)
+
+        AppState.shared.$offlineMode.sink { [weak self] on in self?.offlineMenuItem.state = on ? .on : .off }.store(in: &cancellables)
+        Offline.shared.start()
 
         recorder.onLevel = { [weak self] l in self?.hud.level(l) }
         recorder.warmSeconds = UserDefaults.standard.object(forKey: "micWarmSeconds") as? Double ?? 60
@@ -4110,7 +4340,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if let r = Updater.consumeJustUpdated() {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { self.showUpdatePrompt(r, mode: .installed) }
         }
-        if Config.apiKey == nil { hud.message("No API key set", kind: .error); hud.hide(after: 4) }
+        if Config.apiKey == nil, !AppState.shared.offlineMode { hud.message("No API key set", kind: .error); hud.hide(after: 4) }
+    }
+
+    @objc func toggleOffline() { AppState.shared.offlineMode.toggle() }
+
+    /// Says why something that needs Gemini can't run now. Returns false when it can.
+    private func needsGemini(_ what: String) -> Bool {
+        guard Offline.shared.route != .gemini else { return false }
+        hud.message(AppState.shared.offlineMode ? "\(what) is off in offline mode" : Config.apiKey == nil ? "\(what) needs a Gemini key" : "\(what) needs internet", kind: .info); hud.hide(after: 2)
+        return true
     }
 
     @objc func showWindow() {
@@ -4355,7 +4594,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc func polish() { polish(preset: nil) }
 
     func polish(preset: PolishPreset?) {
-        guard !busy, !recorder.recording else { return }
+        guard !busy, !recorder.recording, !needsGemini("Polish") else { return }
         busy = true
         let app = NSWorkspace.shared.frontmostApplication?.localizedName
         let snap = Selection.capture()
@@ -4410,32 +4649,39 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @discardableResult
     func begin(command: Bool = false) -> Bool {
         guard !busy, !recorder.recording else { return false }
+        if command, needsGemini("Command mode") { return false }
+        let route = Offline.shared.route
+        if route == .unavailable {
+            let why = Offline.shared.state == .downloading ? "Offline model still downloading" : AppState.shared.offlineMode ? "Offline model not downloaded" : "No internet"
+            hud.message(why, kind: .error); hud.hide(after: 2); return false
+        }
+        offline = route == .offline
         editWatch?.finish(); editWatch = nil
         commandMode = command
         frontApp = NSWorkspace.shared.frontmostApplication?.localizedName
         frontPid = NSWorkspace.shared.frontmostApplication?.processIdentifier
-        let ls = LiveSession(translateTo: command ? "" : Config.translateTo); live = ls; ls.start()
-        Gemini.preconnect()
+        let ls = offline ? nil : LiveSession(translateTo: command ? "" : Config.translateTo); live = ls; ls?.start()
+        if offline { Offline.warmUp(AppState.shared.offlineLanguage) } else { Gemini.preconnect() }
         if Config.onlyMyVoice, let ref = Voiceprint.load(),
-           let gate = VoiceGate(reference: ref, threshold: Config.voiceThreshold, emit: { ls.send($0) }) {
+           let gate = VoiceGate(reference: ref, threshold: Config.voiceThreshold, emit: { ls?.send($0) }) {
             voiceGate = gate
             recorder.onChunk = { gate.push($0) }
         } else {
             voiceGate = nil
-            recorder.onChunk = { ls.send($0) }
+            recorder.onChunk = { ls?.send($0) }
         }
         do { try recorder.start() } catch {
-            ls.cancel(); live = nil; voiceGate = nil; recorder.onChunk = nil
+            ls?.cancel(); live = nil; voiceGate = nil; recorder.onChunk = nil
             hud.message("Mic error", kind: .error); hud.hide(after: 2); return false
         }
         startedAt = Date()
         setIcon("mic.fill")
-        let listenLabel = command ? "Command" : Config.translateLanguageName().map { "Translating → \($0)" } ?? (voiceGate != nil ? "Only you" : nil)
+        let listenLabel = command ? "Command" : offline ? "Offline" : Config.translateLanguageName().map { "Translating → \($0)" } ?? (voiceGate != nil ? "Only you" : nil)
         hud.listening(label: listenLabel)
         AppState.shared.phase = listenLabel ?? "Listening…"
         focus = Selection.capture()   // after the mic starts so AX lookups don't delay it
         let editing = !(focus?.selected.isEmpty ?? true)
-        if editing && !command {
+        if editing && !command && !offline {
             let correctedLabel = voiceGate != nil ? "Only you" : nil
             if correctedLabel != listenLabel {
                 hud.listening(label: correctedLabel)
@@ -4476,6 +4722,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let (wav, _) = recorder.stop()
         let app = frontApp, pid = frontPid
         let command = commandMode; commandMode = false
+        let offline = self.offline, offlineLang = AppState.shared.offlineLanguage, canRescue = Offline.shared.canRescue
         let captured = focus; focus = nil
         let ctx = captured.map { FocusContext.Snapshot(before: $0.before, selected: String($0.selected.prefix(FocusContext.maxSelected)), after: $0.after) }
         let ls = live; live = nil; recorder.onChunk = nil
@@ -4494,16 +4741,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     return
                 }
                 let effectiveWav = gatedPCM.map { Recorder.wav(pcm16: $0) } ?? wav
+                if command && offline {   // the command key was added after an offline recording had started
+                    await MainActor.run { self.hud.message("Command mode needs internet", kind: .info); self.hud.hide(after: 2) }
+                    return
+                }
                 if command {
                     try await self.runCommand(live: ls, wav: effectiveWav, context: captured, app: app, pid: pid, released: released, stoppedAt: stoppedAt)
                     return
                 }
                 let targetLang = (ctx?.selected.isEmpty ?? true) ? Config.translateTo : ""
-                let translating = !targetLang.isEmpty
-                var text = "", model = "", edited = false
+                let translating = !targetLang.isEmpty && !offline
+                var text = "", model = "", edited = false, offlineRaw: String?
                 let liveRaw = await ls?.finish(preferOriginal: !translating)
                 let liveDone = Date()
-                if let raw = liveRaw {
+                if offline {
+                    let raw = try await Offline.transcribe(wav: effectiveWav, lang: offlineLang)
+                    (text, model, offlineRaw) = (Offline.tidy(raw), "offline+tinyasr", raw)
+                } else if let raw = liveRaw {
                     (text, model, edited) = await Gemini.cleanup(raw: raw, appName: app, context: ctx, translateTo: translating ? targetLang : nil, alreadyTranslated: translating)
                     model = (translating ? "live-translate+" : "live+") + model
                 } else if translating {   // live translate failed: batch transcribe, then ask cleanup model to translate
@@ -4512,16 +4766,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     model = txModel + "+" + model
                 } else {   // live connection failed or missed speech: fall back to batch audio upload
                     do {
-                        (text, model, edited) = try await Gemini.transcribe(wav: effectiveWav, appName: app, context: ctx)
+                        // With TinyASR at hand there is no reason to wait out every Gemini timeout
+                        let limit = canRescue ? 8 + Double(effectiveWav.count) / 32000 / 10 : 0
+                        (text, model, edited) = try await Gemini.within(limit) { try await Gemini.transcribe(wav: effectiveWav, appName: app, context: ctx) }
                     } catch {
+                        if canRescue, let raw = try? await Offline.transcribe(wav: effectiveWav, lang: offlineLang), !raw.isEmpty {
+                            (text, model, offlineRaw) = (Offline.tidy(raw), "offline-rescue+tinyasr", raw)
+                        } else {
                         guard let part = ls?.partial, !part.isEmpty else { throw error }
                         (text, model, edited) = await Gemini.cleanup(raw: part, appName: app, context: ctx)
                         model = "live-partial+" + model
+                        }
                     }
                 }
                 let ms = { (a: Date, b: Date) in Int(b.timeIntervalSince(a) * 1000) }
                 let timing = ["tail": ms(released, stoppedAt), "live": ms(stoppedAt, liveDone), "cleanup": ms(liveDone, Date()), "total": ms(released, Date())]
-                let heard = liveRaw ?? ls?.partial
+                let heard = offlineRaw ?? liveRaw ?? ls?.partial
                 let (fText, fModel, fEdited) = (text, model, edited)
                 await MainActor.run {
                     let (text, model, edited) = (fText, fModel, fEdited)
@@ -4719,6 +4979,44 @@ if args.count >= 2, args[1] == "--learn-test" {
     let mergeOK = fresh.map { $0.id } == ["describe → dScribe"] && Learner.merge(fresh, into: &l).isEmpty && l.fixes.count == 1
     print("\(mergeOK ? "ok  " : "FAIL") forgotten fixes stay forgotten, known ones aren't added twice")
     exit(failed == 0 && mergeOK ? 0 : 1)
+}
+
+if args.count >= 2, args[1] == "--offline-test" {
+    // DScribe --offline-test  (no model or network needed: where dictations go, and the local spelling fixes)
+    var failed = 0
+    func check(_ ok: Bool, _ what: String) { print("\(ok ? "ok  " : "FAIL") \(what)"); if !ok { failed += 1 } }
+    let R = { (m: Bool, f: Bool, o: Bool, k: Bool, d: Bool) in Offline.route(mode: m, fallback: f, online: o, hasKey: k, hasModel: d) }
+    check(R(false, true, true, true, true) == .gemini, "online uses Gemini")
+    check(R(false, true, false, true, true) == .offline, "no internet uses TinyASR")
+    check(R(false, false, false, true, true) == .unavailable, "no internet with the fallback off says so")
+    check(R(false, true, false, true, false) == .unavailable, "no internet and no model says so")
+    check(R(false, true, true, false, true) == .offline, "no API key uses TinyASR")
+    check(R(true, false, true, true, true) == .offline, "offline mode never uses Gemini")
+    check(R(true, true, true, true, false) == .unavailable, "offline mode without the model does not fall back to Gemini")
+    let w = Offline.Words(hints: ["TinyASR", "Shof.in", "Locum"], fixes: [.init(heard: "tab pillar", meant: "TabPilot"), .init(heard: "razopei", meant: "Razorpay")])
+    for (raw, want) in [("Using the tiny ASR now...", "Using the TinyASR now."), ("Open tab pillar, then Razopei.", "Open TabPilot, then Razorpay."),
+                        ("Push locum today.", "Push Locum today."), ("A tiny locomotive.", "A tiny locomotive."), ("My calendly.", "https://x.y/$1")] {
+        let got = Offline.tidy(raw, words: w, snippets: [Snippet(trigger: "my calendly", expansion: "https://x.y/$1")])
+        check(got == want, "[\(raw)] -> [\(got)]")
+    }
+    exit(failed == 0 ? 0 : 1)
+}
+
+if args.count >= 3, args[1] == "--offline" {
+    // DScribe --offline file.wav [en|hi|mr]  (TinyASR on this Mac; downloads the model the first time)
+    let wav = try! Data(contentsOf: URL(fileURLWithPath: args[2])), lang = args.count > 3 ? args[3] : "en"
+    Task {
+        do {
+            if !Offline.isDownloaded(lang) { try await Offline.fetch(lang) }
+            for pass in ["first", "again"] {
+                let t = Date(), raw = try await Offline.transcribe(wav: wav, lang: lang)
+                print(String(format: "%@: %.3f s for %.1f s of audio", pass, Date().timeIntervalSince(t), Double(wav.count) / 32000))
+                if pass == "again" { print("RAW:   \(raw)\nCLEAN: [\(Offline.tidy(raw))]") }
+            }
+        } catch { print("ERROR: \(error)"); exit(1) }
+        exit(0)
+    }
+    RunLoop.main.run()
 }
 
 if args.count >= 2, args[1] == "--learn" {

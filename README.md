@@ -22,6 +22,11 @@ An open-source alternative to Wispr Flow. Free on the Gemini API free tier; the 
 - **Cursor-aware.** Reads the text around your cursor, so new dictation matches what's already there: capitalization, names, language and tone. A space is added automatically when you continue a word.
 - **Edit mode.** Select text, hold the hotkey (Right Option by default) and say what to do with it: *"make this more formal"* or *"translate to Hindi"*. The selection is replaced with the edited text and the Flow Bar shows *Edited*. Plain dictation still replaces the selection with your words.
 - **Command mode.** Hold the hotkey **+ ⇧** (or press ⇧ while already holding it), say what you want, release. With text selected, the result replaces it (*"make this shorter"*, *"reply politely that I can't make it"*); a question about it (*"what does this mean?"*) copies the answer to the clipboard and leaves your text alone. With nothing selected, DScribe writes new text at the cursor (*"write a thank-you note to Priya"*). Unlike Edit mode, what you say is always treated as an instruction, and selections in Electron and web apps are found with a `⌘C` fallback. If something fails, your text is unchanged; if you switch apps before it finishes, the result is copied instead of pasted. Selections up to 12,000 characters. If your hotkey is Right ⇧, use ⌃ instead. On by default; turn it off in the *Hotkey* panel.
+- **Offline.** Transcribes on your Mac with Telegram's [TinyASR](https://github.com/dkaraush/tinyasr) instead of Gemini.
+  - **Automatic (on by default).** With no internet, no API key, or when Gemini fails, DScribe uses it for that dictation. The Flow Bar says *Offline*.
+  - **Offline mode.** Turn it on in the *Offline* panel or the menu bar and every dictation stays on your Mac; it never falls back to Gemini. It works without an API key.
+  - The model (about 35 MB) downloads once to `~/.dscribe/models/`, by itself when you are online and not on a hotspot. Pick English, Hindi + English or Marathi + English.
+  - Your dictionary, learned names and whole-phrase snippets still apply. AI cleanup, edit mode, command mode, Polish and translation need Gemini: text you select is replaced by what you say, and translation types what you said.
 - **Learning (off by default).** Turn on *Learn from my dictations* in the app window's *Learning* panel. Three things then happen:
   - Fix a misheard name by hand within a minute of dictating (*"describe"* → *"dScribe"*) and DScribe remembers it. It only learns sound-alike names and terms, not rewordings or typos, and only in apps whose text fields Accessibility can read.
   - Every 25 dictations it sends up to 80 recent history entries to Gemini to find mis-hearings that repeat and habits in how you write. A mis-hearing is kept only if your history shows it at least twice.
@@ -93,6 +98,7 @@ hotkey up
 | `HUD` | Flow Bar: a Core Animation pill, its 60 fps timer runs only while listening or processing |
 | `UsageStore`, `HistoryStore` | Local JSONL files in `~/.dscribe/` (usage kept 400 days) |
 | `Learner`, `EditWatch` | Learned names and habits (`learned.json`): a few one-shot reads of the field in the minute after a paste, and a history review every 25 dictations; no timers while idle |
+| `Offline` | TinyASR (Rust, linked in): routing, model download with pinned checksums, transcription after release. The model loads when a recording starts (about 120 MB) and is dropped 2 minutes after the last use |
 | `AfterDictation` | Runs the optional `~/.dscribe/after-dictation` script, one at a time on a background queue |
 | `Updater` | GitHub Releases check, DMG download, SHA-256 + signature checks, in-place swap |
 | `MainView` (SwiftUI) | Setup, Hotkey, Only my voice, Learning, Polish, Try it, History, Usage, Updates panels |
@@ -114,7 +120,7 @@ Cleanup and Polish race the first model (`gemini-3.1-flash-lite`) against the la
 
 ## Privacy
 
-Audio goes straight from your Mac to the Google Gemini API using your own key. If *Only my voice* is enabled, your voiceprint and speaker model stay on your Mac and voice matching runs locally; only the gated audio goes to Gemini. The text around your cursor (up to ~600 characters before, ~300 after, and any selection) is also sent to the Gemini API with each dictation that goes through cleanup, and with each command; DScribe never reads it from password fields. DScribe has no server and no telemetry. Your key never leaves your machine except in requests to Google. Free-tier Gemini usage may be used by Google to improve its products — use a paid key if that matters to you. Snippet expansions stay on your Mac (only trigger phrases are sent), and history is stored only locally in `~/.dscribe/history.jsonl` (turn off *Save history* to stop, *Clear…* to delete). If you install an after-dictation script, it receives the audio and text of each dictation on your Mac; what it does with them is up to that script. If you turn on *Learning*, DScribe re-reads the field you dictated into for up to a minute (that check stays on your Mac), sends up to 80 recent history entries to Gemini for each review, and adds what it learned to later requests; commands also include up to 6 dictations from the last hour in the same app.
+Audio goes straight from your Mac to the Google Gemini API using your own key, except when a dictation is transcribed offline: then neither audio nor text leaves your Mac. In *Offline mode* that is every dictation, and Learning's reviews are paused. The offline model is downloaded from Hugging Face. If *Only my voice* is enabled, your voiceprint and speaker model stay on your Mac and voice matching runs locally; only the gated audio goes to Gemini. The text around your cursor (up to ~600 characters before, ~300 after, and any selection) is also sent to the Gemini API with each dictation that goes through cleanup, and with each command; DScribe never reads it from password fields. DScribe has no server and no telemetry. Your key never leaves your machine except in requests to Google. Free-tier Gemini usage may be used by Google to improve its products — use a paid key if that matters to you. Snippet expansions stay on your Mac (only trigger phrases are sent), and history is stored only locally in `~/.dscribe/history.jsonl` (turn off *Save history* to stop, *Clear…* to delete). If you install an after-dictation script, it receives the audio and text of each dictation on your Mac; what it does with them is up to that script. If you turn on *Learning*, DScribe re-reads the field you dictated into for up to a minute (that check stays on your Mac), sends up to 80 recent history entries to Gemini for each review, and adds what it learned to later requests; commands also include up to 6 dictations from the last hour in the same app.
 
 ## Build from source
 
@@ -124,7 +130,7 @@ git clone https://github.com/jnikhil652/dscribe && cd dscribe
 ./make-dmg.sh     # → DScribe.dmg
 ```
 
-Requires Xcode command-line tools (Swift 5.9+). Headless pipeline test (no mic needed):
+Requires Xcode command-line tools (Swift 5.9+) and [Rust](https://rustup.rs) (the offline engine is fetched at a pinned commit and built). Headless pipeline test (no mic needed):
 
 ```sh
 DScribe.app/Contents/MacOS/DScribe --live sample.wav [AppName]   # 16 kHz mono PCM16 WAV
@@ -132,6 +138,8 @@ DSCRIBE_CONTEXT_SELECTED="hey can u send it" DScribe.app/Contents/MacOS/DScribe 
 DSCRIBE_CONTEXT_SELECTED="hey can u send it" DScribe.app/Contents/MacOS/DScribe --command "make this formal" Mail   # command mode without the mic
 DScribe.app/Contents/MacOS/DScribe --guard "Zebra, please call" "Please call"   # offline: first/last word guard
 DScribe.app/Contents/MacOS/DScribe --clean "raw transcript" [AppName]   # the cleanup step without audio
+DScribe.app/Contents/MacOS/DScribe --offline sample.wav [en|hi|mr]   # TinyASR on this Mac; downloads the model the first time
+DScribe.app/Contents/MacOS/DScribe --offline-test   # no model needed: when offline is used, and local spelling fixes
 DScribe.app/Contents/MacOS/DScribe --learn-test   # offline: which hand edits are learned
 DScribe.app/Contents/MacOS/DScribe --learn   # review your saved history and print what it would learn; saves nothing
 DScribe.app/Contents/MacOS/DScribe --voice-score enroll.wav test.wav [blockSeconds=1.0]   # score speaker similarity per block
