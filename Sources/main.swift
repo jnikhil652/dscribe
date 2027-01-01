@@ -1991,6 +1991,39 @@ enum HistoryStore {
     }
 }
 
+// MARK: - After-dictation script
+
+/// If the person put an executable at ~/.dscribe/after-dictation, runs it after each dictation with two files: the audio (16 kHz WAV)
+/// and a JSON with what was heard and typed. Both are deleted when it ends. Runs after the text is pasted, one at a time, and never delays dictation.
+enum AfterDictation {
+    static let path = Config.dir + "/after-dictation"
+    private static let queue = DispatchQueue(label: "dscribe.after-dictation", qos: .utility)
+
+    static func run(wav: Data, info: [String: Any]) {
+        guard FileManager.default.isExecutableFile(atPath: path) else { return }
+        queue.async {
+            let fm = FileManager.default, dir = fm.temporaryDirectory.appendingPathComponent("dscribe-" + UUID().uuidString)
+            defer { try? fm.removeItem(at: dir) }
+            do {
+                try fm.createDirectory(at: dir, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+                let audio = dir.appendingPathComponent("audio.wav"), json = dir.appendingPathComponent("info.json")
+                try wav.write(to: audio)
+                try JSONSerialization.data(withJSONObject: info).write(to: json)
+                let p = Process()
+                p.executableURL = URL(fileURLWithPath: path)
+                p.arguments = [audio.path, json.path]
+                p.standardInput = FileHandle.nullDevice; p.standardOutput = FileHandle.nullDevice; p.standardError = FileHandle.nullDevice
+                p.qualityOfService = .utility
+                try p.run()
+                let limit = DispatchWorkItem { p.terminate() }
+                DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 120, execute: limit)
+                p.waitUntilExit()
+                limit.cancel()
+            } catch { NSLog("DScribe after-dictation error: \(error)") }
+        }
+    }
+}
+
 // MARK: - Learning
 
 /// What DScribe picked up from this person's dictations, saved in ~/.dscribe/learned.json. Off until turned on.
@@ -4497,6 +4530,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     Inserter.paste(out)
                     let shown = out.trimmingCharacters(in: .whitespacesAndNewlines)   // history/HUD never show the added space
                     AppState.shared.add(text: shown, model: model, app: app, raw: heard, ms: timing)
+                    if !translating {
+                        AfterDictation.run(wav: effectiveWav, info: ["text": shown, "raw": heard ?? "", "edited": edited, "app": app ?? "", "model": model, "ms": timing])
+                    }
                     if Learner.enabled {
                         if !edited && !translating { self.editWatch = EditWatch(pasted: shown) { [weak self] in self?.learn($0) } }
                         Learner.reviewIfDue()
